@@ -13,6 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from dataclasses import dataclass
+
+from huggingface_hub.dataclasses import strict
+
 from ...configuration_utils import PreTrainedConfig
 from ...utils import logging
 from ..auto.configuration_auto import AutoConfig
@@ -21,6 +25,8 @@ from ..auto.configuration_auto import AutoConfig
 logger = logging.get_logger(__name__)
 
 
+@strict(accept_kwargs=True)
+@dataclass(repr=False)
 class VisionEncoderDecoderConfig(PreTrainedConfig):
     r"""
     [`VisionEncoderDecoderConfig`] is the configuration class to store the configuration of a
@@ -72,22 +78,18 @@ class VisionEncoderDecoderConfig(PreTrainedConfig):
     sub_configs = {"encoder": AutoConfig, "decoder": AutoConfig}
     has_no_defaults_at_init = True
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        if "encoder" not in kwargs or "decoder" not in kwargs:
-            raise ValueError(
-                f"A configuration of type {self.model_type} cannot be instantiated because "
-                f"not both `encoder` and `decoder` sub-configurations are passed, but only {kwargs}"
-            )
+    is_encoder_decoder: bool = True
 
-        encoder_config = kwargs.pop("encoder")
-        encoder_model_type = encoder_config.pop("model_type")
-        decoder_config = kwargs.pop("decoder")
-        decoder_model_type = decoder_config.pop("model_type")
+    def __post_init__(self, **kwargs):
+        if "encoder" in kwargs and "decoder" in kwargs:
+            encoder_config = kwargs.pop("encoder")
+            encoder_model_type = encoder_config.pop("model_type")
+            decoder_config = kwargs.pop("decoder")
+            decoder_model_type = decoder_config.pop("model_type")
 
-        self.encoder = AutoConfig.for_model(encoder_model_type, **encoder_config)
-        self.decoder = AutoConfig.for_model(decoder_model_type, **decoder_config)
-        self.is_encoder_decoder = True
+            self.encoder = AutoConfig.for_model(encoder_model_type, **encoder_config)
+            self.decoder = AutoConfig.for_model(decoder_model_type, **decoder_config)
+        super().__post_init__(**kwargs)
 
     @classmethod
     def from_encoder_decoder_configs(
