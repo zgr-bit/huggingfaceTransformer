@@ -662,8 +662,6 @@ class GenerationTesterMixin:
             ):
                 self.skipTest(reason="May fix in the future: need model-specific fixes")
 
-            # Set seed for deterministic test - ensures reproducible model initialization and inputs
-            set_seed(42)
             # enable cache
             config, inputs_dict = self.prepare_config_and_inputs_for_generate(batch_size=1)
             set_config_for_less_flaky_test(config)
@@ -703,12 +701,16 @@ class GenerationTesterMixin:
             }
             logits_processor_kwargs = self._get_logits_processor_kwargs(config=model.config)
 
+            # Reset seed before each generate call to ensure identical RNG state
+            set_seed(42, deterministic=True)
             output_greedy = model.generate(**generation_kwargs, **inputs_dict, **logits_processor_kwargs)
 
             # test with the same assistant model or randomly init one
             # in the first case all candidate tokens are accepted, in the second none is accepted
             # case when some are accepted and some not is hard to reproduce, so let's hope this catches most errors :)
             if assistant_type == "random":
+                # Reset seed before creating assistant model to ensure consistent random initialization
+                set_seed(43, deterministic=True)
                 assistant_model = model_class(config).to(torch_device).eval()
             else:
                 assistant_model = model
@@ -716,6 +718,9 @@ class GenerationTesterMixin:
             assistant_model.generation_config.num_assistant_tokens = 2  # see b)
             assistant_model.generation_config.num_assistant_tokens_schedule = "constant"  # see b)
             generation_kwargs.update({"assistant_model": assistant_model})
+
+            # Reset seed again before assisted generate to match greedy RNG state
+            set_seed(42, deterministic=True)
             output_assisted = model.generate(**generation_kwargs, **inputs_dict, **logits_processor_kwargs)
 
             # `gpt_oss` seems to have larger differences on CPU every other generated tokens, sth. like
@@ -762,8 +767,6 @@ class GenerationTesterMixin:
             ):
                 self.skipTest(reason="May fix in the future: need model-specific fixes")
 
-            # Set seed for deterministic test - ensures reproducible model initialization and inputs
-            set_seed(42)
             # enable cache
             config, inputs_dict = self.prepare_config_and_inputs_for_generate(batch_size=1)
 
@@ -1122,8 +1125,6 @@ class GenerationTesterMixin:
         # When supported, tests that the decoder model can generate from `inputs_embeds` instead of `input_ids`
         # if fails, you should probably update the `prepare_inputs_for_generation` function
         for model_class in self.all_generative_model_classes:
-            # Set seed for deterministic test - ensures reproducible model initialization and inputs
-            set_seed(42)
             config, inputs_dict = self.prepare_config_and_inputs_for_generate()
 
             # This test is for decoder-only models (encoder-decoder models have native input embeddings support in the
@@ -1256,8 +1257,6 @@ class GenerationTesterMixin:
             if any(model_name in model_class.__name__.lower() for model_name in ["umt5"]):
                 self.skipTest(reason="TODO: needs modeling or test input preparation fixes for compatibility")
 
-            # Set seed for deterministic test - ensures reproducible model initialization and inputs
-            set_seed(42)
             config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
 
             if not hasattr(config.get_text_config(), "use_cache"):
@@ -1311,10 +1310,14 @@ class GenerationTesterMixin:
             }
 
             # Traditional way of generating text, with `return_dict_in_generate` to return the past key values
+            # Reset seed to ensure deterministic generation
+            set_seed(42, deterministic=True)
             outputs = model.generate(**inputs, **generate_kwargs, max_new_tokens=4)
 
             # Let's generate again, but passing the past key values in between (3 + 1 = 4 tokens). Note that the
             # inputs may need to be tweaked across `generate` calls (like the attention mask).
+            # Reset seed again to match the RNG state from the first generate call
+            set_seed(42, deterministic=True)
             outputs_cached = model.generate(**inputs, **generate_kwargs, max_new_tokens=3)
 
             # Continue from the tokens generated above, preparing the inputs accordingly
@@ -1441,8 +1444,6 @@ class GenerationTesterMixin:
             if not model_class._can_compile_fullgraph:
                 self.skipTest(reason="This model does not support the static cache format")
 
-            # Set seed for deterministic test - ensures reproducible model initialization and inputs
-            set_seed(42)
             config, inputs_dict = self.prepare_config_and_inputs_for_generate()
             set_config_for_less_flaky_test(config)
             main_input = inputs_dict[model_class.main_input_name]

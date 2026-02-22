@@ -235,8 +235,6 @@ def _test_eager_matches_sdpa_inference(
         return False
 
     for model_class in self.all_model_classes:
-        # Set seed for deterministic test - ensures reproducible model initialization and inputs
-        set_seed(42)
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         set_config_for_less_flaky_test(config)
 
@@ -559,8 +557,6 @@ def _test_eager_matches_batched_and_grouped_inference(self, name, dtype):
         )
 
     for model_class in self.all_model_classes:
-        # Set seed for deterministic test - ensures reproducible model initialization and inputs
-        set_seed(42)
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         set_config_for_less_flaky_test(config)
         model = model_class(config).eval().to(torch_device).to(dtype)
@@ -1350,8 +1346,6 @@ class ModelTesterMixin:
         as `self.x = torch.tensor(...)` in a Module (as we cannot correctly recover from meta device if it's not
         registered as parameter/buffer). To test this, we initialize the model on a meta device and then move it onto
         the torch_device and perform a forward pass."""
-        # Set seed to ensure stable model initialization - avoids numerical issues (NaN) with some models
-        set_seed(42)
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
         for model_class in self.all_model_classes:
@@ -1517,8 +1511,6 @@ class ModelTesterMixin:
                     msg += str(e)
                     raise AssertionError(msg)
 
-        # Set seed for deterministic test - ensures reproducible model initialization and inputs
-        set_seed(42)
         config, batched_input = self.model_tester.prepare_config_and_inputs_for_common()
         set_config_for_less_flaky_test(config)
 
@@ -1647,7 +1639,6 @@ class ModelTesterMixin:
 
                 inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
 
-                set_seed(42)
                 model = model_class(config)
                 model.to(torch_device)
                 model.train()
@@ -2006,26 +1997,47 @@ class ModelTesterMixin:
         return self.model_tester.prepare_config_and_inputs_for_common()
 
     def test_feed_forward_chunking(self):
-        (
-            original_config,
-            inputs_dict,
-        ) = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            set_seed(42)
-            model = model_class(copy.deepcopy(original_config))
-            model.to(torch_device)
-            model.eval()
+        # Check if test is disabled for this model
+        if not getattr(self, "test_feed_forward_chunking", True):
+            self.skipTest(reason="test_feed_forward_chunking is set to `False`")
 
-            hidden_states_no_chunk = model(**self._prepare_for_class(inputs_dict, model_class))[0]
+        # Disable deterministic algorithms for this test as it compares different computation paths
+        # (chunked vs non-chunked) which legitimately produce slightly different numerical results
+        # when deterministic mode forces different algorithm implementations
+        original_deterministic = torch.are_deterministic_algorithms_enabled()
+        torch.use_deterministic_algorithms(False)
 
-            set_seed(42)
-            original_config.chunk_size_feed_forward = 1
-            model = model_class(copy.deepcopy(original_config))
-            model.to(torch_device)
-            model.eval()
+        try:
+            (
+                original_config,
+                inputs_dict,
+            ) = self.model_tester.prepare_config_and_inputs_for_common()
+            for model_class in self.all_model_classes:
+                # Create BOTH models with same random weights before any forward passes
+                # Model 1: no chunking
+                config_no_chunk = copy.deepcopy(original_config)
+                model_no_chunk = model_class(config_no_chunk)
+                model_no_chunk.to(torch_device)
+                model_no_chunk.eval()
 
-            hidden_states_with_chunk = model(**self._prepare_for_class(inputs_dict, model_class))[0]
-            torch.testing.assert_close(hidden_states_no_chunk, hidden_states_with_chunk, rtol=1e-3, atol=1e-3)
+                # Model 2: with chunking (must use same random seed as model 1)
+                config_with_chunk = copy.deepcopy(original_config)
+                config_with_chunk.chunk_size_feed_forward = 1
+                model_with_chunk = model_class(config_with_chunk)
+                model_with_chunk.to(torch_device)
+                model_with_chunk.eval()
+
+                # Copy weights from model 1 to model 2 to ensure they're identical
+                model_with_chunk.load_state_dict(model_no_chunk.state_dict())
+
+                # Now run forward passes and compare
+                hidden_states_no_chunk = model_no_chunk(**self._prepare_for_class(inputs_dict, model_class))[0]
+                hidden_states_with_chunk = model_with_chunk(**self._prepare_for_class(inputs_dict, model_class))[0]
+
+                torch.testing.assert_close(hidden_states_no_chunk, hidden_states_with_chunk, rtol=1e-3, atol=1e-3)
+        finally:
+            # Restore original deterministic setting
+            torch.use_deterministic_algorithms(original_deterministic)
 
     def test_resize_position_vector_embeddings(self):
         if not self.test_resize_position_embeddings:
@@ -2846,7 +2858,6 @@ class ModelTesterMixin:
             inputs_dict_class = self._prepare_for_class(inputs_dict, model_class)
             model = model_class(copy.deepcopy(config)).eval()
             model = model.to(torch_device)
-            set_seed(42)
             base_output = model(**inputs_dict_class)
 
             model_size = compute_module_sizes(model)[0][""]
@@ -2895,7 +2906,6 @@ class ModelTesterMixin:
             inputs_dict_class = self._prepare_for_class(inputs_dict, model_class)
             model = model_class(copy.deepcopy(config)).eval()
             model = model.to(torch_device)
-            set_seed(42)
             base_output = model(**inputs_dict_class)
 
             model_size = compute_module_sizes(model)[0][""]
@@ -2936,7 +2946,6 @@ class ModelTesterMixin:
             model = model_class(copy.deepcopy(config)).eval()
             model = model.to(torch_device)
 
-            set_seed(42)
             base_output = model(**inputs_dict_class)
 
             model_size = compute_module_sizes(model)[0][""]
@@ -2979,7 +2988,6 @@ class ModelTesterMixin:
             model = model_class(config).eval()
             model = model.to(torch_device)
 
-            set_seed(42)
             base_output = model(**inputs_dict_class)
 
             model_size = compute_module_sizes(model)[0][""]
@@ -3099,9 +3107,6 @@ class ModelTesterMixin:
         if not self.test_mismatched_shapes:
             self.skipTest(reason="test_mismatched_shapes is set to False")
 
-        # Set seed for deterministic weight initialization
-        set_seed(42)
-
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
         configs_no_init = _config_zero_init(config)
@@ -3215,8 +3220,6 @@ class ModelTesterMixin:
             if not model_class._supports_attention_backend and not attn_implementation.startswith("flash_attention"):
                 continue
 
-            # Set seed for deterministic test - ensures reproducible model initialization and inputs
-            set_seed(42)
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
             # flash attention variants does not always support arbitrary headim
@@ -4943,7 +4946,6 @@ class ModelTesterMixin:
             model = model_class(config).eval()
             model = model.to(torch_device)
 
-            set_seed(42)
             with torch.no_grad():
                 outputs = model.get_text_features(**inputs_dict)
 
@@ -5061,7 +5063,6 @@ class ModelTesterMixin:
             model = model_class(config).eval()
             model = model.to(torch_device)
 
-            set_seed(42)
             with torch.no_grad():
                 outputs = model.get_image_features(**inputs_dict)
 
@@ -5222,7 +5223,6 @@ class ModelTesterMixin:
             model = model_class(config).eval()
             model = model.to(torch_device)
 
-            set_seed(42)
             with torch.no_grad():
                 outputs = model.get_audio_features(**inputs_dict)
 
@@ -5354,7 +5354,6 @@ class ModelTesterMixin:
             model = model_class(config).eval()
             model = model.to(torch_device)
 
-            set_seed(42)
             with torch.no_grad():
                 outputs = model.get_video_features(**inputs_dict)
 
