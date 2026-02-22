@@ -197,8 +197,66 @@ def _leading_symbol_prefix(name: str) -> str:
     Returns:
         `str`: The leading prefix, or empty string if no match.
     """
-    match = re.match(r"^([A-Z][a-z0-9]+)", name) or re.match(r"^([A-Za-z0-9]+)", name)
+    # match camel-case prefix (ex. "Llama" from "LlamaAttention")
+    match = re.match(r"^([A-Z][a-z0-9]+)", name)
+    if match:
+        return match.group(1)
+    # match lowercase prefix followed by capital (ex. "newmodel" from "newmodelAttention")
+    match = re.match(r"^([a-z0-9]+)(?=[A-Z])", name)
+    if match:
+        return match.group(1)
+    # fallback: match any alphanumeric
+    match = re.match(r"^([A-Za-z0-9]+)", name)
     return match.group(1) if match else ""
+
+
+def _strip_type_hints(code: str) -> str:
+    """
+    Strip type hints from Python code to improve embedding similarity.
+
+    Removes:
+    - Function parameter type hints: `def foo(x: int)` -> `def foo(x)`
+    - Return type hints: `def foo() -> int:` -> `def foo():`
+    - Variable annotations: `x: int = 5` -> `x = 5`
+
+    Args:
+        code (`str`): The source code to strip type hints from.
+
+    Returns:
+        `str`: The code with type hints removed.
+    """
+    # Remove return type hints first: `-> Type:` -> `:`
+    # Match: -> followed by optional whitespace, type expression, then colon
+    # The type can contain brackets, dots, spaces, etc.
+    # Remove any whitespace before the colon
+    code = re.sub(r"->\s*[^:\n]+:\s*", ": ", code)
+    
+    # Remove function parameter type hints: `param: Type` -> `param`
+    # Match identifier followed by colon and type, ending at comma, ), =, or newline
+    # Use lookahead to ensure we're in a function parameter context
+    # Pattern: word boundary, identifier, colon, type (not containing = or :), then comma/paren/equals
+    code = re.sub(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*[^=,):\n]+(?=\s*[,)=])", r"\1", code)
+    
+    # Remove variable annotations: `var: Type = value` -> `var = value`
+    # Match identifier, colon, type, equals sign
+    # Preserve spacing around equals
+    code = re.sub(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*[^=\n]+\s*=", r"\1 =", code)
+    
+    # Clean up any extra spaces that might have been created
+    code = re.sub(r"  +", " ", code)
+    # Clean up spaces around commas
+    code = re.sub(r"\s*,\s*", ", ", code)
+    # Clean up spaces before colons (from return type removal)
+    code = re.sub(r"\s+:", ":", code)
+    # Clean up spaces around parentheses
+    code = re.sub(r"\(\s+", "(", code)
+    code = re.sub(r"\s+\)", ")", code)
+    # Clean up spaces around equals
+    code = re.sub(r"\s*=\s*", " = ", code)
+    # Remove double spaces again after all replacements
+    code = re.sub(r"  +", " ", code)
+    
+    return code
 
 
 def _sanitize_for_embedding(code: str, model_hint: str | None, symbol_hint: str | None) -> str:
@@ -214,6 +272,7 @@ def _sanitize_for_embedding(code: str, model_hint: str | None, symbol_hint: str 
         `str`: The sanitized code with model-specific identifiers replaced by 'Model'.
     """
     base = _strip_source_for_tokens(code)
+    base = _strip_type_hints(base)
     variants = set()
     if model_hint:
         variants.add(model_hint)
@@ -257,6 +316,8 @@ class CodeSimilarityAnalyzer:
         self.model = AutoModel.from_pretrained(EMBEDDING_MODEL, torch_dtype="auto", device_map="auto").eval()
 
         self.device = self.model.device
+        # Get dtype from model parameters
+        self.dtype = next(self.model.parameters()).dtype if hasattr(self.model, 'parameters') and len(list(self.model.parameters())) > 0 else torch.float32
         self.index_dir: Path | None = None
 
     # ---------- HUB IO ----------
@@ -407,7 +468,9 @@ class CodeSimilarityAnalyzer:
             `np.ndarray`: Stacked embeddings for all texts.
         """
         output = []
-        for i in tqdm(range(0, len(texts), BATCH_SIZE), desc="encode", leave=False):
+        num_batches = (len(texts) + BATCH_SIZE - 1) // BATCH_SIZE
+        batch_indices = list(range(0, len(texts), BATCH_SIZE))
+        for i in tqdm(batch_indices, desc="Encoding definitions", total=num_batches, unit="batch"):
             output.append(self._encode_batch(texts[i : i + BATCH_SIZE]))
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -425,7 +488,7 @@ class CodeSimilarityAnalyzer:
         sanitized_sources = []
         tokens_map = {}
 
-        for file_path in tqdm(files, desc="parse", leave=False):
+        for file_path in tqdm(files, desc="Parsing modeling files", unit="file"):
             model_hint = self._infer_model_from_relative_path(file_path)
             (
                 _,
@@ -442,11 +505,17 @@ class CodeSimilarityAnalyzer:
             f"encoding {len(sanitized_sources)} definitions with {EMBEDDING_MODEL} (device={self.device.type}, batch={BATCH_SIZE}, max_length={MAX_LENGTH})"
         )
         embeddings = self.encode(sanitized_sources)
-        safetensors_save({"embeddings": embeddings}, EMBEDDINGS_PATH)
-        with open(INDEX_MAP_PATH, "w", encoding="utf-8") as file:
-            json.dump({int(i): identifiers[i] for i in range(len(identifiers))}, file)
-        with open(TOKENS_PATH, "w", encoding="utf-8") as file:
-            json.dump(tokens_map, file)
+        
+        logging.info("Saving index files...")
+        with tqdm(total=3, desc="Saving index", unit="file") as pbar:
+            safetensors_save({"embeddings": embeddings}, EMBEDDINGS_PATH)
+            pbar.update(1)
+            with open(INDEX_MAP_PATH, "w", encoding="utf-8") as file:
+                json.dump({int(i): identifiers[i] for i in range(len(identifiers))}, file)
+            pbar.update(1)
+            with open(TOKENS_PATH, "w", encoding="utf-8") as file:
+                json.dump(tokens_map, file)
+            pbar.update(1)
 
         self.index_dir = Path.cwd()
 
@@ -458,23 +527,31 @@ class CodeSimilarityAnalyzer:
         self_model_normalized: str,
         self_name: str,
         k: int,
+        dates: dict[str, str] | None = None,
     ) -> list[tuple[str, float]]:
         similarities = query_embedding_row @ base_embeddings.T
-        indices = np.argpartition(-similarities, k + 32)[: k + 32]
+        buffer_size = min(k + 200, len(similarities))
+        indices = np.argpartition(-similarities, buffer_size)[: buffer_size]
         indices = indices[np.argsort(-similarities[indices])]
         output = []
         for match_id in indices:
             identifier = identifier_map[int(match_id)]
             parent_relative_path, match_name = identifier.split(":", 1)
             parent_model = Path(parent_relative_path).parts[0]
-            if match_name == self_name:
-                continue
+            # Skip if BOTH same name AND same model
             if self_model_normalized and _normalize(parent_model) == self_model_normalized:
                 continue
             output.append((identifier, float(similarities[match_id])))
-            if len(output) >= k:
-                break
-        return output
+        # Sort by score (descending), then by release date (ascending, oldest first) for tie-breaking
+        if dates:
+            def sort_key(item):
+                identifier, score = item
+                relative_path = identifier.split(":")[0]
+                model_id = Path(relative_path).parts[0] if Path(relative_path).parts else ""
+                release = dates.get(model_id, "9999-99-99")  # Unknown dates sort last
+                return (-score, release)
+            output.sort(key=sort_key)
+        return output[:k]
 
     def _topk_jaccard(
         self,
@@ -503,8 +580,7 @@ class CodeSimilarityAnalyzer:
         for identifier in identifiers:
             parent_relative_path, match_name = identifier.split(":", 1)
             parent_model = Path(parent_relative_path).parts[0]
-            if match_name == self_name:
-                continue
+            # Skip only if same model
             if self_model_normalized and _normalize(parent_model) == self_model_normalized:
                 continue
             tokens = set(tokens_map.get(identifier, []))
@@ -517,7 +593,7 @@ class CodeSimilarityAnalyzer:
         return scores[:k]
 
     def analyze_file(
-        self, modeling_file: Path, top_k_per_item: int = 5, allow_hub_fallback: bool = True, use_jaccard=False
+        self, modeling_file: Path, top_k_per_item: int = 10, allow_hub_fallback: bool = True, use_jaccard=False, dates: dict[str, str] | None = None
     ) -> dict[str, dict[str, list]]:
         """
         Analyze a modeling file and find similar code definitions in the index.
@@ -526,6 +602,7 @@ class CodeSimilarityAnalyzer:
             modeling_file (`Path`): Path to the modeling file to analyze.
             top_k_per_item (`int`, *optional*, defaults to 5): Number of top matches to return per definition.
             allow_hub_fallback (`bool`, *optional*, defaults to `True`): Whether to download index from Hub if not found locally.
+            dates (`dict[str, str]` or `None`, *optional*): Mapping of model_id to release date for tie-breaking.
 
         Returns:
             `dict[str, dict[str, list]]`: Dictionary mapping definition names to their similarity results.
@@ -560,7 +637,7 @@ class CodeSimilarityAnalyzer:
         for i, query_identifier in enumerate(query_identifiers):
             query_name = query_identifier.split(":")[-1]
             embedding_top = self._topk_embedding(
-                query_embeddings[i], base_embeddings, identifier_map, self_model_normalized, query_name, top_k_per_item
+                query_embeddings[i], base_embeddings, identifier_map, self_model_normalized, query_name, top_k_per_item, dates
             )
             embedding_set = {identifier for identifier, _ in embedding_top}
             kind = definitions_kind.get(query_identifier, "function")
@@ -693,10 +770,13 @@ def main():
     """CLI entry point for the modular model detector."""
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(prog="hf-code-sim")
-    parser.add_argument("--build", action="store_true")
+    parser.add_argument("--build", default=False, action="store_true")
     parser.add_argument("--modeling-file", type=str, help='You can just specify "vits" if you are lazy like me.')
     parser.add_argument(
         "--push-new-index", action="store_true", help="After --build, push index files to a Hub dataset."
+    )
+    parser.add_argument(
+        "--push-only", action="store_true", help="Push existing index files to Hub without rebuilding."
     )
     parser.add_argument(
         "--hub-dataset", type=str, default=HUB_DATASET_DEFAULT, help="Hub dataset repo id to pull/push the index."
@@ -705,6 +785,10 @@ def main():
     args = parser.parse_args()
 
     analyzer = CodeSimilarityAnalyzer(hub_dataset=args.hub_dataset)
+
+    if args.push_only:
+        analyzer.push_index_to_hub()
+        return
 
     if args.build:
         analyzer.build_index()
@@ -721,7 +805,7 @@ def main():
         modeling_file = os.path.join("src", "transformers", "models", modeling_file, f"modeling_{modeling_file}.py")
 
     results = analyzer.analyze_file(
-        Path(modeling_file), top_k_per_item=5, allow_hub_fallback=True, use_jaccard=args.use_jaccard
+        Path(modeling_file), top_k_per_item=10, allow_hub_fallback=True, use_jaccard=args.use_jaccard, dates=dates
     )
     modeling_filename = Path(modeling_file).name
     release_key = modeling_filename.split("modeling_")[-1][:-3]
@@ -908,6 +992,62 @@ def main():
             logging.info(_format_table(headers, table_rows, row_styles))
             logging.info("")
 
+    # Model class match summary
+    class_entries = grouped.get("class", [])
+    if class_entries:
+        total_classes = len(class_entries)
+        model_class_matches: dict[str, set[str]] = {}
+        # Mean embedding score
+        model_class_scores: dict[str, dict[str, float]] = {}
+        for query_name, data in class_entries:
+            for identifier, _score in data.get("embedding", []):
+                try:
+                    relative_path, _ = identifier.split(":", 1)
+                except ValueError:
+                    continue
+                model_id = Path(relative_path).parts[0] if Path(relative_path).parts else "?"
+                model_class_matches.setdefault(model_id, set()).add(query_name)
+                per_model_scores = model_class_scores.setdefault(model_id, {})
+                if query_name not in per_model_scores or _score > per_model_scores[query_name]:
+                    per_model_scores[query_name] = _score
+
+        # Filter out models whose matched‑class set is strictly contained in another model's set.
+        # let C_m be the set of classes matched by model m. If there exists a model n such that
+        # C_m ⊂ C_n, then m is considered redundant and removed.
+        # This de-emphasizes models that are "covered" by a more "core" model like Llama.
+        model_items = list(model_class_matches.items())
+        redundant_models: set[str] = set()
+        for i, (model_i, classes_i) in enumerate(model_items):
+            if not classes_i:
+                continue
+            for j, (model_j, classes_j) in enumerate(model_items):
+                if i == j:
+                    continue
+                if classes_i.issubset(classes_j) and len(classes_j) > len(classes_i):
+                    redundant_models.add(model_i)
+                    break
+
+        filtered_items = [(m, cls_set) for m, cls_set in model_items if m not in redundant_models]
+
+        sorted_models = sorted(
+            filtered_items,
+            key=lambda x: len(x[1]),
+            reverse=True,
+        )
+        logging.info(_colorize_heading("Model class match summary"))
+        logging.info("")
+        logging.info(f"Total classes: {total_classes}")
+        logging.info("")
+        logging.info("Models with most matched classes:")
+        for model_id, matched in sorted_models[:15]:
+            pct = 100.0 * len(matched) / total_classes
+            scores_for_model = model_class_scores.get(model_id, {})
+            mean_score = sum(scores_for_model.values()) / len(scores_for_model) if scores_for_model else 0.0
+            logging.info(
+                f"  {model_id:25s}: {len(matched):2d}/{total_classes} classes ({pct:5.1f}%), "
+                f"mean score {mean_score:.4f}"
+            )
+        logging.info("")
 
 if __name__ == "__main__":
     main()
