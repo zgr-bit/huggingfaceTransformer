@@ -443,7 +443,7 @@ def mlp_forward(self, hidden_states):
     with on_device(router_logits.device):
         routing_data, gather_idx, scatter_idx = routing(router_logits, self.router.top_k)
 
-    routed_out = self.experts(hidden_states, routing_data, gather_idx, scatter_idx)
+    routed_out = self.experts(hidden_states, routing_data, gather_idx, scatter_idx=scatter_idx)
     routed_out = routed_out.reshape(batch_size, -1, self.router.hidden_dim)
     return routed_out, router_logits
 
@@ -524,8 +524,12 @@ def load_and_swizzle_mxfp4(module, param_name, param_value, target_device, trito
             blocks = blocks.reshape(local_experts, module.intermediate_size * 2, -1)
         else:
             blocks = blocks.reshape(local_experts, -1, module.intermediate_size // 2)
-        if getattr(target_device, "type", target_device) == "cpu":
-            target_device = torch.accelerator.current_accelerator().type if hasattr(torch, "accelerator") else "cuda"
+        if (
+            getattr(target_device, "type", target_device) == "cpu"
+            and hasattr(torch, "accelerator")
+            and torch.accelerator.current_accelerator() is not None
+        ):
+            target_device = torch.accelerator.current_accelerator().type
         blocks = blocks.to(target_device).contiguous()
         scales = scales.to(target_device).contiguous()
         with on_device(target_device):
@@ -564,8 +568,12 @@ def swizzle_mxfp4_convertops(blocks, scales, module, proj, target_device, triton
     )
 
     local_experts = blocks.size(0)
-    if getattr(target_device, "type", target_device) == "cpu":
-        target_device = torch.accelerator.current_accelerator().type if hasattr(torch, "accelerator") else "cuda"
+    if (
+        getattr(target_device, "type", target_device) == "cpu"
+        and hasattr(torch, "accelerator")
+        and torch.accelerator.current_accelerator() is not None
+    ):
+        target_device = torch.accelerator.current_accelerator().type
 
     blocks = blocks.to(target_device).contiguous()
     scales = scales.to(target_device).contiguous()
@@ -574,8 +582,6 @@ def swizzle_mxfp4_convertops(blocks, scales, module, proj, target_device, triton
         blocks = blocks.reshape(local_experts, module.intermediate_size * 2, -1)
     else:
         blocks = blocks.reshape(local_experts, -1, module.intermediate_size // 2)
-    if getattr(target_device, "type", target_device) == "cpu":
-        target_device = "cuda"
 
     with on_device(target_device):
         triton_weight_tensor, weight_scale = swizzle_mxfp4(
@@ -619,7 +625,7 @@ def replace_with_mxfp4_linear(model, quantization_config=None, modules_to_not_co
     from .hub_kernels import get_kernel
 
     global triton_kernels_hub
-    triton_kernels_hub = get_kernel("kernels-community/triton_kernels")
+    triton_kernels_hub = get_kernel("kernels-community/gpt-oss-triton-kernels")
 
     has_been_replaced = False
     for module_name, module in model.named_modules():
