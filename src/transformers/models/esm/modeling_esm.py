@@ -94,32 +94,30 @@ class RotaryEmbedding(torch.nn.Module):
         inv_freq = 1.0 / (10000 ** (torch.arange(0, dim, 2, dtype=torch.int64).float() / dim))
         self.register_buffer("inv_freq", inv_freq)
 
-        self._seq_len_cached = None
-        self._cos_cached = None
-        self._sin_cached = None
+    def _update_cos_sin_tables(self, x, seq_dimension=2, seq_len=None, position_ids=None):
+        if seq_len is None:
+            seq_len = x.shape[seq_dimension]
 
-    def _update_cos_sin_tables(self, x, seq_dimension=2):
-        seq_len = x.shape[seq_dimension]
-
-        # Reset the tables if the sequence length has changed,
-        # or if we're on a new device (possibly due to tracing for instance)
-        if seq_len != self._seq_len_cached or self._cos_cached.device != x.device:
-            self._seq_len_cached = seq_len
+        if position_ids is None:
             t = torch.arange(x.shape[seq_dimension], device=x.device).type_as(self.inv_freq)
-            freqs = torch.outer(t, self.inv_freq)
-            emb = torch.cat((freqs, freqs), dim=-1).to(x.device)
+        else:
+            t = position_ids.squeeze()
+        freqs = torch.outer(t, self.inv_freq)
+        emb = torch.cat((freqs, freqs), dim=-1).to(x.device)
 
-            self._cos_cached = emb.cos()[None, None, :, :]
-            self._sin_cached = emb.sin()[None, None, :, :]
+        cos = emb.cos()[None, None, :, :]
+        sin = emb.sin()[None, None, :, :]
 
-        return self._cos_cached, self._sin_cached
+        return cos, sin
 
-    def forward(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        self._cos_cached, self._sin_cached = self._update_cos_sin_tables(k, seq_dimension=-2)
+    def forward(
+        self, q: torch.Tensor, k: torch.Tensor, seq_len: int | None = None, position_ids: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cos, sin = self._update_cos_sin_tables(k, seq_dimension=-2, seq_len=seq_len, position_ids=position_ids)
 
         return (
-            apply_rotary_pos_emb(q, self._cos_cached, self._sin_cached).to(dtype=q.dtype),
-            apply_rotary_pos_emb(k, self._cos_cached, self._sin_cached).to(dtype=k.dtype),
+            apply_rotary_pos_emb(q, cos, sin).to(dtype=q.dtype),
+            apply_rotary_pos_emb(k, cos, sin).to(dtype=k.dtype),
         )
 
 
@@ -341,7 +339,10 @@ class EsmSelfAttention(nn.Module):
         query_layer = query_layer * self.attention_head_size**-0.5
 
         if self.position_embedding_type == "rotary":
-            query_layer, key_layer = self.rotary_embeddings(query_layer, key_layer)
+            seq_len = kwargs.get("max_length_k")
+            query_layer, key_layer = self.rotary_embeddings(
+                query_layer, key_layer, seq_len, kwargs.get("position_ids")
+            )
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -662,6 +663,7 @@ class EsmModel(EsmPreTrainedModel):
             past_key_values=None,
         )
 
+        kwargs["position_ids"] = position_ids
         encoder_outputs = self.encoder(
             inputs_embeds,
             attention_mask=attention_mask,

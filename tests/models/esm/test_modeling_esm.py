@@ -41,6 +41,7 @@ if is_torch_available():
     from transformers import EsmForMaskedLM, EsmForSequenceClassification, EsmForTokenClassification, EsmModel
     from transformers.models.esm.modeling_esm import (
         EsmEmbeddings,
+        RotaryEmbedding,
         create_position_ids_from_input_ids,
     )
 
@@ -245,6 +246,73 @@ class EsmModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     def test_esm_gradient_checkpointing(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_forward_and_backwards(*config_and_inputs, gradient_checkpointing=True)
+
+    def test_rotary_embedding_with_position_ids(self):
+        """Test that RotaryEmbedding uses explicit position_ids when provided."""
+        dim = 16
+        rotary = RotaryEmbedding(dim)
+
+        batch_size, num_heads, seq_len, head_dim = 1, 4, 6, dim
+        q = torch.randn(batch_size, num_heads, seq_len, head_dim)
+        k = torch.randn(batch_size, num_heads, seq_len, head_dim)
+
+        q_default, k_default = rotary(q, k)
+
+        position_ids = torch.tensor([0, 1, 2, 3, 4, 5])
+        q_explicit, k_explicit = rotary(q, k, position_ids=position_ids)
+        torch.testing.assert_close(q_default, q_explicit)
+        torch.testing.assert_close(k_default, k_explicit)
+
+        custom_position_ids = torch.tensor([5, 4, 3, 2, 1, 0])
+        q_custom, k_custom = rotary(q, k, position_ids=custom_position_ids)
+        self.assertFalse(torch.allclose(q_default, q_custom))
+        self.assertFalse(torch.allclose(k_default, k_custom))
+
+    def test_rotary_embedding_with_seq_len(self):
+        """Test that RotaryEmbedding accepts seq_len parameter without errors."""
+        dim = 16
+        rotary = RotaryEmbedding(dim)
+
+        batch_size, num_heads, seq_len, head_dim = 1, 4, 6, dim
+        q = torch.randn(batch_size, num_heads, seq_len, head_dim)
+        k = torch.randn(batch_size, num_heads, seq_len, head_dim)
+
+        q_out, k_out = rotary(q, k, seq_len=seq_len)
+        self.assertEqual(q_out.shape, q.shape)
+        self.assertEqual(k_out.shape, k.shape)
+
+        q_ref, k_ref = rotary(q, k)
+        torch.testing.assert_close(q_out, q_ref)
+        torch.testing.assert_close(k_out, k_ref)
+
+    def test_model_forward_with_custom_position_ids(self):
+        """Test that EsmModel forward correctly propagates position_ids through to rotary embeddings."""
+        config_and_inputs = self.model_tester.prepare_config_and_inputs()
+        config = config_and_inputs[0]
+        input_ids = config_and_inputs[1]
+        input_mask = config_and_inputs[2]
+
+        config.position_embedding_type = "rotary"
+        model = EsmModel(config=config)
+        model.to(torch_device)
+        model.eval()
+
+        result_default = model(input_ids, attention_mask=input_mask)
+
+        padding_idx = config.pad_token_id
+        position_ids = create_position_ids_from_input_ids(input_ids, padding_idx)
+        result_explicit = model(input_ids, attention_mask=input_mask, position_ids=position_ids)
+
+        torch.testing.assert_close(
+            result_default.last_hidden_state, result_explicit.last_hidden_state, atol=1e-5, rtol=1e-5
+        )
+
+        shifted_position_ids = position_ids + 10
+        result_shifted = model(input_ids, attention_mask=input_mask, position_ids=shifted_position_ids)
+
+        self.assertFalse(
+            torch.allclose(result_default.last_hidden_state, result_shifted.last_hidden_state, atol=1e-5, rtol=1e-5)
+        )
 
     @slow
     def test_model_from_pretrained(self):
