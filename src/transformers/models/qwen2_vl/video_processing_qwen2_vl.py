@@ -19,7 +19,6 @@
 """video processor class for Qwen2-VL."""
 
 import math
-from typing import Optional
 
 import torch
 import torchvision.transforms.v2.functional as tvF
@@ -105,7 +104,7 @@ class Qwen2VLVideoProcessor(BaseVideoProcessor):
 
         super().__init__(size=size, **kwargs)
 
-    def _further_process_kwargs(
+    def _standardize_kwargs(
         self,
         size: SizeDict | None = None,
         min_pixels: int | None = None,
@@ -126,7 +125,7 @@ class Qwen2VLVideoProcessor(BaseVideoProcessor):
         else:
             size = {**self.size}
 
-        return super()._further_process_kwargs(size=size, **kwargs)
+        return super()._standardize_kwargs(size=size, **kwargs)
 
     def sample_frames(
         self,
@@ -203,7 +202,7 @@ class Qwen2VLVideoProcessor(BaseVideoProcessor):
         videos: list["torch.Tensor"],
         do_resize: bool,
         size: SizeDict,
-        interpolation: Optional["tvF.InterpolationMode"],
+        resample: "PILImageResampling | tvF.InterpolationMode | int | None",
         do_rescale: bool,
         rescale_factor: float,
         do_normalize: bool,
@@ -232,7 +231,7 @@ class Qwen2VLVideoProcessor(BaseVideoProcessor):
                 stacked_videos = self.resize(
                     image=stacked_videos,
                     size=SizeDict(height=resized_height, width=resized_width),
-                    interpolation=interpolation,
+                    resample=resample,
                 )
             resized_videos_grouped[shape] = stacked_videos
         resized_videos = reorder_videos(resized_videos_grouped, grouped_videos_index)
@@ -246,7 +245,7 @@ class Qwen2VLVideoProcessor(BaseVideoProcessor):
             resized_height, resized_width = get_image_size(stacked_videos[0], channel_dim=ChannelDimension.FIRST)
 
             # Fused rescale and normalize
-            stacked_videos = self.rescale_and_normalize(
+            stacked_videos = self._rescale_and_normalize(
                 stacked_videos, do_rescale, rescale_factor, do_normalize, image_mean, image_std
             )
             patches = stacked_videos

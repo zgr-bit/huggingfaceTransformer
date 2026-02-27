@@ -1911,7 +1911,7 @@ def requires_backends(obj, backends):
         obj: object to be checked
         backends: list or tuple of backends to check.
     """
-    if not isinstance(backends, (list, tuple)):
+    if not isinstance(backends, list | tuple):
         backends = [backends]
 
     name = obj.__name__ if hasattr(obj, "__name__") else obj.__class__.__name__
@@ -2203,6 +2203,17 @@ class _LazyModule(ModuleType):
                         value = getattr(fb_module, fallback_name)
                         setattr(self, fallback_name, value)
                         setattr(self, name, value)
+                        return value
+                    except Exception as e:
+                        logger.debug(f"Could not load fallback {fallback_name}: {e}")
+            # V5: Handle *ImageProcessorFast backward compatibility
+            # Similar to TokenizerFast, but for image processors
+            if name.endswith("ImageProcessorFast"):
+                fallback_name = name[:-4]  # Remove "Fast"
+                if fallback_name in self._class_to_module:
+                    try:
+                        fb_module = self._get_module(self._class_to_module[fallback_name])
+                        value = getattr(fb_module, fallback_name)
                         return value
                     except Exception as e:
                         logger.debug(f"Could not load fallback {fallback_name}: {e}")
