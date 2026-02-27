@@ -35,6 +35,7 @@ from tokenizers.trainers import BpeTrainer, UnigramTrainer, WordLevelTrainer, Wo
 
 from transformers.utils.hub import cached_file
 
+from .convert_slow_tokenizer import SpmConverter
 from .integrations.ggml import convert_gguf_tokenizer
 from .modeling_gguf_pytorch_utils import load_gguf_checkpoint
 from .tokenization_utils_base import (
@@ -162,7 +163,8 @@ class TokenizersBackend(PreTrainedTokenizerBase):
             try:
                 from .convert_slow_tokenizer import SentencePieceExtractor
 
-                local_kwargs = SentencePieceExtractor(vocab_file).extract(cls.model, **local_kwargs)
+                extractor = SentencePieceExtractor(vocab_file)
+                local_kwargs = extractor.extract(cls.model, **local_kwargs)
                 try:
                     from .convert_slow_tokenizer import SLOW_TO_FAST_CONVERTERS
 
@@ -176,6 +178,23 @@ class TokenizersBackend(PreTrainedTokenizerBase):
                 # what used to be in `convert_slow`
                 if hasattr(cls, "convert_from_spm_model"):
                     local_kwargs = cls.convert_from_spm_model(**local_kwargs)
+
+                # Generic spm fallback to build tokenizer_object from spm proto
+                # Only for TokenizersBackend itself (e.g. MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS);
+                # subclasses with their own __init__ build their own tokenizer with proper config.
+                if "tokenizer_object" not in local_kwargs and (
+                    cls is TokenizersBackend or "__init__" not in cls.__dict__
+                ):
+                    tokenizer_object = SpmConverter.converted_from_proto(
+                        proto=extractor.proto,
+                        vocab=local_kwargs.get("vocab"),
+                        merges=local_kwargs.get("merges"),
+                    )
+                    if tokenizer_object is not None:
+                        local_kwargs["tokenizer_object"] = tokenizer_object
+                        local_kwargs.pop("vocab", None)
+                        local_kwargs.pop("merges", None)
+
             except Exception as e:  # TODO only catch deserialization error here!
                 logger.warning(
                     f"Could not extract SentencePiece model from {vocab_file} using sentencepiece library due to {e}. "
@@ -183,9 +202,12 @@ class TokenizersBackend(PreTrainedTokenizerBase):
                 )
                 from .convert_slow_tokenizer import TikTokenConverter
 
-                local_kwargs["vocab"], local_kwargs["merges"] = TikTokenConverter(
+                converter = TikTokenConverter(
                     vocab_file=vocab_file, extra_special_tokens=local_kwargs.get("extra_special_tokens")
-                ).extract_vocab_merges_from_model(vocab_file)
+                )
+                local_kwargs["tokenizer_object"] = converter.converted()
+                local_kwargs.pop("vocab", None)
+                local_kwargs.pop("merges", None)
 
             return local_kwargs
 
