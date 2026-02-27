@@ -322,6 +322,42 @@ def _build_checkpoint_conversion_mapping():
                 target_patterns="LayerNorm.bias",
             ),
         ],
+        "nomic_bert": [
+            # Embeddings & Pooler
+            WeightRenaming("emb_ln", "embeddings.LayerNorm"),
+            # Encoder Layers Renaming
+            WeightRenaming(
+                r"encoder.layers.(\d+).attn.out_proj.weight",
+                r"layers.\1.self_attn.o_proj.weight",
+            ),
+            WeightRenaming(
+                r"encoder.layers.(\d+).mlp.fc11.weight",
+                r"layers.\1.mlp.gate_proj.weight",
+            ),
+            WeightRenaming(
+                r"encoder.layers.(\d+).mlp.fc12.weight",
+                r"layers.\1.mlp.up_proj.weight",
+            ),
+            WeightRenaming(r"encoder.layers.(\d+).mlp.fc2.weight", r"layers.\1.mlp.down_proj.weight"),
+            WeightRenaming(
+                r"encoder.layers.(\d+).norm1",
+                r"layers.\1.post_attention_layernorm",
+            ),
+            WeightRenaming(
+                r"encoder.layers.(\d+).norm2",
+                r"layers.\1.post_mlp_layernorm",
+            ),
+            WeightRenaming("encoder.layers.", "nomic_bert.layers."),
+            WeightConverter(
+                source_patterns=["attn.Wqkv.weight"],
+                target_patterns=[
+                    "self_attn.q_proj.weight",
+                    "self_attn.k_proj.weight",
+                    "self_attn.v_proj.weight",
+                ],
+                operations=[Chunk(dim=0)],
+            ),
+        ],
     }
     mapping["legacy"] += [
         WeightRenaming(
@@ -336,7 +372,10 @@ def _build_checkpoint_conversion_mapping():
 
     mapping["ernie4_5_moe"] = mapping["qwen2_moe"].copy()
     mapping["ernie4_5_moe"] += [
-        WeightRenaming("mlp.moe_statics.e_score_correction_bias", "mlp.gate.moe_statics.e_score_correction_bias")
+        WeightRenaming(
+            "mlp.moe_statics.e_score_correction_bias",
+            "mlp.gate.moe_statics.e_score_correction_bias",
+        )
     ]
     mapping["minimax_m2"] = mapping["mixtral"].copy()
     mapping["minimax_m2"] += [
@@ -367,7 +406,9 @@ def get_checkpoint_conversion_mapping(model_type):
 
 
 def register_checkpoint_conversion_mapping(
-    model_type: str, mapping: list[WeightConverter | WeightRenaming], overwrite: bool = False
+    model_type: str,
+    mapping: list[WeightConverter | WeightRenaming],
+    overwrite: bool = False,
 ) -> None:
     global _checkpoint_conversion_mapping_cache
     if _checkpoint_conversion_mapping_cache is None:
