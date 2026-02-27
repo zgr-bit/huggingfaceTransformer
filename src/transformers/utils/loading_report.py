@@ -126,6 +126,14 @@ def _color(s, color):
         return s
 
 
+def _palette(color: str):
+    """Return the ANSI code for the given color or format if `sys.stdout` is interactive, else return an empty string."""
+    if sys.stdout.isatty():
+        return PALETTE[color]
+    else:
+        return ""
+
+
 def _get_terminal_width(default=80):
     try:
         return shutil.get_terminal_size().columns
@@ -179,7 +187,7 @@ class LoadStateDictInfo:
         tips = ""
         if self.unexpected_keys:
             tips += (
-                f"\n- {_color('UNEXPECTED', 'orange') + PALETTE['italic']}\t:can be ignored when loading from different "
+                f"\n- {_color('UNEXPECTED', 'orange') + _palette('italic')}\t:can be ignored when loading from different "
                 "task/architecture; not ok if you expect identical arch."
             )
             for k in update_key_name(self.unexpected_keys):
@@ -188,7 +196,7 @@ class LoadStateDictInfo:
 
         if self.missing_keys:
             tips += (
-                f"\n- {_color('MISSING', 'red') + PALETTE['italic']}\t:those params were newly initialized because missing "
+                f"\n- {_color('MISSING', 'red') + _palette('italic')}\t:those params were newly initialized because missing "
                 "from the checkpoint. Consider training on your downstream task."
             )
             for k in update_key_name(self.missing_keys):
@@ -197,7 +205,7 @@ class LoadStateDictInfo:
 
         if self.mismatched_keys:
             tips += (
-                f"\n- {_color('MISMATCH', 'yellow') + PALETTE['italic']}\t:ckpt weights were loaded, but they did not match "
+                f"\n- {_color('MISMATCH', 'yellow') + _palette('italic')}\t:ckpt weights were loaded, but they did not match "
                 "the original empty weight shapes."
             )
             iterator = {a: (b, c) for a, b, c in self.mismatched_keys}
@@ -211,7 +219,7 @@ class LoadStateDictInfo:
                 rows.append(data)
 
         if self.conversion_errors:
-            tips += f"\n- {_color('CONVERSION', 'purple') + PALETTE['italic']}\t:originate from the conversion scheme"
+            tips += f"\n- {_color('CONVERSION', 'purple') + _palette('italic')}\t:originate from the conversion scheme"
             for k, v in update_key_name(self.conversion_errors).items():
                 status = _color("CONVERSION", "purple")
                 _details = f"\n\n{v}\n\n"
