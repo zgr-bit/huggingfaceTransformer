@@ -1,0 +1,270 @@
+# Copyright 2026 the HuggingFace Team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+
+from ...file_utils import ModelOutput
+from ...utils import auto_docstring
+from ..eomt.configuration_eomt import EomtConfig
+from ..eomt.modeling_eomt import (
+    EomtAttention,
+    EomtDropPath,
+    EomtEmbeddings,
+    EomtForUniversalSegmentation,
+    EomtHungarianMatcher,
+    EomtLayer,
+    EomtLayerNorm2d,
+    EomtLayerScale,
+    EomtLoss,
+    EomtMaskHead,
+    EomtMLP,
+    EomtPreTrainedModel,
+    EomtScaleBlock,
+    EomtScaleLayer,
+    EomtSwiGLUFFN,
+)
+
+
+class VideomtConfig(EomtConfig):
+    model_type = "videomt"
+
+
+class VideomtAttention(EomtAttention):
+    pass
+
+
+class VideomtEmbeddings(EomtEmbeddings):
+    def __init__(self, config: VideomtConfig):
+        super().__init__(config)
+        self.mask_token = nn.Parameter(torch.zeros(1, 1, config.hidden_size))
+
+    def forward(self, pixel_values: torch.Tensor, bool_masked_pos: torch.Tensor | None = None) -> torch.Tensor:
+        if pixel_values.ndim == 5:
+            batch_size, num_frames, num_channels, height, width = pixel_values.shape
+            pixel_values = pixel_values.reshape(batch_size * num_frames, num_channels, height, width)
+
+            if bool_masked_pos is not None and bool_masked_pos.ndim >= 3:
+                bool_masked_pos = bool_masked_pos.reshape(batch_size * num_frames, -1)
+        elif bool_masked_pos is not None and bool_masked_pos.ndim > 2:
+            bool_masked_pos = bool_masked_pos.reshape(bool_masked_pos.shape[0], -1)
+
+        if bool_masked_pos is not None:
+            if bool_masked_pos.dtype != torch.bool:
+                raise ValueError(f"Expected bool_masked_pos dtype to be torch.bool, but got {bool_masked_pos.dtype}.")
+
+            if bool_masked_pos.shape[0] != pixel_values.shape[0]:
+                raise ValueError(
+                    f"Expected bool_masked_pos batch dimension to match pixel_values batch dimension "
+                    f"({pixel_values.shape[0]}), but got {bool_masked_pos.shape[0]}."
+                )
+
+            patch_size = self.config.patch_size
+            expected_num_patches = (pixel_values.shape[-2] // patch_size) * (pixel_values.shape[-1] // patch_size)
+            if bool_masked_pos.shape[-1] != expected_num_patches:
+                raise ValueError(
+                    f"Expected bool_masked_pos to provide one value per patch ({expected_num_patches}), "
+                    f"but got {bool_masked_pos.shape[-1]}."
+                )
+
+        batch_size = pixel_values.shape[0]
+        target_dtype = self.patch_embeddings.projection.weight.dtype
+        embeddings = self.patch_embeddings(pixel_values.to(dtype=target_dtype))
+
+        if bool_masked_pos is not None:
+            mask_token = self.mask_token.to(embeddings.dtype)
+            embeddings = torch.where(bool_masked_pos.unsqueeze(-1), mask_token, embeddings)
+
+        cls_tokens = self.cls_token.expand(batch_size, -1, -1)
+        register_tokens = self.register_tokens.expand(batch_size, -1, -1)
+
+        embeddings = embeddings + self.position_embeddings(self.position_ids)
+        embeddings = torch.cat([cls_tokens, register_tokens, embeddings], dim=1)
+        embeddings = self.dropout(embeddings)
+        return embeddings
+
+
+class VideomtDropPath(EomtDropPath):
+    pass
+
+
+class VideomtMLP(EomtMLP):
+    pass
+
+
+class VideomtGatedMLP(EomtSwiGLUFFN):
+    pass
+
+
+class VideomtLayer(EomtLayer):
+    pass
+
+
+class VideomtLayerScale(EomtLayerScale):
+    pass
+
+
+class VideomtHungarianMatcher(EomtHungarianMatcher):
+    pass
+
+
+class VideomtLoss(EomtLoss):
+    pass
+
+
+@dataclass
+@auto_docstring(
+    custom_intro="""
+    Class for outputs of [`VideomtForUniversalSegmentationOutput`].
+
+    This output can be directly passed to [`~VideomtVideoProcessor.post_process_semantic_segmentation`] or
+    [`~VideomtVideoProcessor.post_process_instance_segmentation`] or
+    [`~VideomtVideoProcessor.post_process_panoptic_segmentation`] to compute final segmentation maps. Please, see
+    [`~VideomtVideoProcessor`] for details regarding usage.
+    """
+)
+class VideomtForUniversalSegmentationOutput(ModelOutput):
+    r"""
+    loss (`torch.Tensor`, *optional*):
+        The computed loss, returned when labels are present.
+    class_queries_logits (`torch.FloatTensor`):
+        A tensor of shape `(batch_size, num_queries, num_labels + 1)` representing the proposed classes for each
+        query. Note the `+ 1` is needed because we incorporate the null class.
+    masks_queries_logits (`torch.FloatTensor`):
+        A tensor of shape `(batch_size, num_queries, height, width)` representing the proposed masks for each
+        query.
+    last_hidden_state (`torch.FloatTensor` of shape `(batch_size, num_channels, height, width)`):
+        Last hidden states (final feature map) of the last layer.
+    hidden_states (`tuple(torch.FloatTensor)`, *optional*, returned when `output_hidden_states=True` is passed or when `config.output_hidden_states=True`):
+        Tuple of `torch.FloatTensor` (one for the output of the embeddings + one for the output of each stage) of
+        shape `(batch_size, sequence_length, hidden_size)`. Hidden-states all layers of the model.
+    attentions (`tuple(tuple(torch.FloatTensor))`, *optional*, returned when `output_attentions=True` is passed or when `config.output_attentions=True`):
+        Tuple of `tuple(torch.FloatTensor)` (one for each layer) of shape `(batch_size, num_heads, sequence_length,
+        sequence_length)`. Self and Cross Attentions weights from transformer decoder.
+    patch_offsets (`list[torch.Tensor]`, *optional*):
+        list of tuples indicating the image index and start and end positions of patches for semantic segmentation.
+    """
+
+    loss: torch.FloatTensor | None = None
+    class_queries_logits: torch.FloatTensor | None = None
+    masks_queries_logits: torch.FloatTensor | None = None
+    last_hidden_state: torch.FloatTensor | None = None
+    hidden_states: tuple[torch.FloatTensor] | None = None
+    attentions: tuple[torch.FloatTensor] | None = None
+    patch_offsets: list[torch.Tensor] | None = None
+
+
+class VideomtPreTrainedModel(EomtPreTrainedModel):
+    pass
+
+
+class VideomtLayerNorm2d(EomtLayerNorm2d):
+    pass
+
+
+class VideomtScaleLayer(EomtScaleLayer):
+    pass
+
+
+class VideomtScaleBlock(EomtScaleBlock):
+    pass
+
+
+class VideomtMaskHead(EomtMaskHead):
+    pass
+
+
+class VideomtForUniversalSegmentation(EomtForUniversalSegmentation):
+    def __init__(self, config: VideomtConfig):
+        super().__init__(config)
+        self.query_updater = nn.Linear(config.hidden_size, config.hidden_size)
+
+    def forward(
+        self,
+        pixel_values: torch.Tensor,
+        mask_labels: list[torch.Tensor] | None = None,
+        class_labels: list[torch.Tensor] | None = None,
+        patch_offsets: list[torch.Tensor] | None = None,
+        **kwargs,
+    ) -> VideomtForUniversalSegmentationOutput:
+        if pixel_values.ndim != 5:
+            raise ValueError(
+                f"Expected 5D pixel_values (batch_size, num_frames, channels, height, width), "
+                f"but got {pixel_values.ndim}D input. For image segmentation, use EomtForUniversalSegmentation instead."
+            )
+
+        if mask_labels is not None or class_labels is not None:
+            raise ValueError(
+                "Video training labels are not supported yet for `VideomtForUniversalSegmentation`; "
+                "please provide flattened frame batches for training."
+            )
+
+        if patch_offsets is not None:
+            raise ValueError(
+                "Video-shaped `patch_offsets` are not supported yet for `VideomtForUniversalSegmentation`; "
+                "please provide flattened frame batches with matching patch offsets."
+            )
+
+        batch_size, num_frames, num_channels, height, width = pixel_values.shape
+        flat_pixel_values = pixel_values.reshape(batch_size * num_frames, num_channels, height, width)
+
+        hidden_states = self.embeddings(flat_pixel_values)
+        query_start_idx = self.num_hidden_layers - self.config.num_blocks
+
+        for layer_module in self.layers[:query_start_idx]:
+            hidden_states = layer_module(hidden_states, attention_mask=None)
+
+        hidden_states = hidden_states.view(batch_size, num_frames, hidden_states.shape[1], hidden_states.shape[2])
+
+        all_masks_queries_logits = []
+        all_class_queries_logits = []
+        all_last_hidden_states = []
+        propagated_query = None
+
+        for frame_idx in range(num_frames):
+            frame_hidden_states = hidden_states[:, frame_idx]
+
+            if propagated_query is None:
+                query_tokens = self.query.weight[None, :, :].expand(batch_size, -1, -1)
+            else:
+                query_tokens = self.query_updater(propagated_query) + self.query.weight[None, :, :]
+            frame_hidden_states = torch.cat((query_tokens.to(frame_hidden_states.device), frame_hidden_states), dim=1)
+
+            for layer_module in self.layers[query_start_idx:]:
+                frame_hidden_states = layer_module(frame_hidden_states, attention_mask=None)
+
+            sequence_output = self.layernorm(frame_hidden_states)
+            masks_queries_logits, class_queries_logits = self.predict(sequence_output)
+
+            all_masks_queries_logits.append(masks_queries_logits)
+            all_class_queries_logits.append(class_queries_logits)
+            all_last_hidden_states.append(sequence_output)
+            propagated_query = frame_hidden_states[:, : self.config.num_queries, :]
+
+        return VideomtForUniversalSegmentationOutput(
+            loss=None,
+            masks_queries_logits=torch.cat(all_masks_queries_logits, dim=0),
+            class_queries_logits=torch.cat(all_class_queries_logits, dim=0),
+            last_hidden_state=torch.cat(all_last_hidden_states, dim=0),
+            patch_offsets=patch_offsets,
+        )
+
+
+__all__ = [
+    "VideomtConfig",
+    "VideomtPreTrainedModel",
+    "VideomtForUniversalSegmentation",
+]
