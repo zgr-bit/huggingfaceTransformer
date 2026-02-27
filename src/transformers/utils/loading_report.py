@@ -235,7 +235,7 @@ class LoadStateDictInfo:
         else:
             headers += ["", ""]
         table = _make_table(rows, headers=headers)
-        tips = f"\n\n{PALETTE['italic']}Notes:{tips}{PALETTE['reset']}"
+        tips = f"\n\n{_palette('italic')}Notes:{tips}{_palette('reset')}"
         report = table + tips
 
         return report
@@ -271,7 +271,7 @@ def log_state_dict_report(
     if report is None:
         return
 
-    prelude = f"{PALETTE['bold']}{model.__class__.__name__} LOAD REPORT{PALETTE['reset']} from: {pretrained_model_name_or_path}\n"
+    prelude = f"{_palette('bold')}{model.__class__.__name__} LOAD REPORT{_palette('reset')} from: {pretrained_model_name_or_path}\n"
 
     # Log the report as warning
     logger.warning(prelude + report)
