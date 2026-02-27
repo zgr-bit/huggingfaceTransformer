@@ -26,12 +26,23 @@ from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, CausalLMOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
-from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple
+from ...utils import (
+    ModelOutput,
+    TransformersKwargs,
+    auto_docstring,
+    can_return_tuple,
+    is_torchaudio_available,
+    logging,
+)
 from ...utils.generic import maybe_autocast, merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
+from ..auto import AutoModel
 from ..fastspeech2_conformer.modeling_fastspeech2_conformer import FastSpeech2ConformerConvolutionModule
 from ..llama.modeling_llama import LlamaAttention, eager_attention_forward
-from .configuration_parakeet import ParakeetCTCConfig, ParakeetEncoderConfig
+from .configuration_parakeet import ParakeetCTCConfig, ParakeetEncoderConfig, ParakeetTDTConfig
+
+
+logger = logging.get_logger(__name__)
 
 
 @dataclass
@@ -45,8 +56,6 @@ class ParakeetEncoderModelOutput(BaseModelOutput):
 
 
 class ParakeetEncoderRelPositionalEncoding(nn.Module):
-    """Relative positional encoding for Parakeet."""
-
     inv_freq: torch.Tensor  # fix linting for `register_buffer`
 
     def __init__(self, config: ParakeetEncoderConfig, device=None):
@@ -334,25 +343,21 @@ class ParakeetPreTrainedModel(PreTrainedModel):
     @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
-
-        if hasattr(self.config, "initializer_range"):
-            std = self.config.initializer_range
-        else:
-            # 0.02 is the standard default value across the library
-            std = getattr(self.config.get_text_config(), "initializer_range", 0.02)
+        std = getattr(self.config, "initializer_range", 0.02)
 
         if isinstance(module, ParakeetEncoderAttention):
-            # Initialize positional bias parameters
             init.normal_(module.bias_u, mean=0.0, std=std)
             init.normal_(module.bias_v, mean=0.0, std=std)
         elif isinstance(module, ParakeetEncoderRelPositionalEncoding):
+            encoder_config = getattr(self.config, "encoder_config", self.config)
             inv_freq = 1.0 / (
-                10000.0 ** (torch.arange(0, self.config.hidden_size, 2, dtype=torch.int64) / self.config.hidden_size)
+                10000.0
+                ** (torch.arange(0, encoder_config.hidden_size, 2, dtype=torch.int64) / encoder_config.hidden_size)
             )
             init.copy_(module.inv_freq, inv_freq)
 
     def _get_subsampling_output_length(self, input_lengths: torch.Tensor):
-        encoder_config = self.config.encoder_config if isinstance(self.config, ParakeetCTCConfig) else self.config
+        encoder_config = getattr(self.config, "encoder_config", self.config)
 
         kernel_size = encoder_config.subsampling_conv_kernel_size
         stride = encoder_config.subsampling_conv_stride
@@ -452,6 +457,7 @@ class ParakeetEncoder(ParakeetPreTrainedModel):
             position_embeddings, p=self.dropout_positions, training=self.training
         )
 
+        output_mask = None
         if attention_mask is not None:
             output_mask = self._get_output_attention_mask(attention_mask, target_length=hidden_states.shape[1])
             attention_mask = output_mask.unsqueeze(1).expand(-1, hidden_states.shape[1], -1)
@@ -475,14 +481,15 @@ class ParakeetEncoder(ParakeetPreTrainedModel):
                 )
 
         return ParakeetEncoderModelOutput(
-            last_hidden_state=hidden_states, attention_mask=output_mask.int() if output_attention_mask else None
+            last_hidden_state=hidden_states,
+            attention_mask=output_mask.int() if output_attention_mask and output_mask is not None else None,
         )
 
 
 @dataclass
-class ParakeetGenerateOutput(ModelOutput):
+class ParakeetCTCGenerateOutput(ModelOutput):
     """
-    Outputs of Parakeet models.
+    Outputs of Parakeet CTC model generation.
 
     Args:
         sequences (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
@@ -506,6 +513,36 @@ class ParakeetGenerateOutput(ModelOutput):
     hidden_states: tuple[tuple[torch.FloatTensor]] | None = None
 
 
+@dataclass
+class ParakeetTDTGenerateOutput(ModelOutput):
+    """
+    Outputs of Parakeet TDT model generation.
+
+    Args:
+        sequences (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
+            The generated sequences. The second dimension (sequence_length) is either equal to `max_length` or shorter
+            if all batches finished early due to the `eos_token_id`.
+        token_timestamps (`torch.FloatTensor` of shape `(batch_size, sequence_length)`, *optional*):
+            Token-level timestamps in seconds indicating when each token was emitted. Only returned when
+            `return_timestamps=True` is passed to `generate()`.
+        token_durations (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
+            Token-level durations in frames indicating how many frames each token spans. Only returned when
+            `return_timestamps=True` is passed to `generate()`.
+        attentions (`tuple(tuple(torch.FloatTensor))`, *optional*, returned when `output_attentions=True`):
+            Tuple of tuples (one element for each layer of the encoder) of `torch.FloatTensor` of shape
+            `(batch_size, num_heads, sequence_length, sequence_length)`. Attentions from the encoder.
+        hidden_states (`tuple(tuple(torch.FloatTensor))`, *optional*, returned when `output_hidden_states=True`):
+            Tuple of tuples (one element for each layer of the encoder) of `torch.FloatTensor` of shape
+            `(batch_size, sequence_length, hidden_size)`. Hidden states from the encoder.
+    """
+
+    sequences: torch.LongTensor
+    token_timestamps: torch.FloatTensor | None = None
+    token_durations: torch.LongTensor | None = None
+    attentions: tuple[tuple[torch.FloatTensor]] | None = None
+    hidden_states: tuple[tuple[torch.FloatTensor]] | None = None
+
+
 @auto_docstring(
     custom_intro="""
     Parakeet Encoder with a Connectionist Temporal Classification (CTC) head.
@@ -516,7 +553,7 @@ class ParakeetForCTC(ParakeetPreTrainedModel):
 
     def __init__(self, config: ParakeetCTCConfig):
         super().__init__(config)
-        self.encoder = ParakeetEncoder(config.encoder_config)
+        self.encoder = AutoModel.from_config(config.encoder_config)
         # Conv rather than linear to be consistent with NeMO decoding layer
         self.ctc_head = nn.Conv1d(config.encoder_config.hidden_size, config.vocab_size, kernel_size=1)
 
@@ -602,7 +639,7 @@ class ParakeetForCTC(ParakeetPreTrainedModel):
         attention_mask: torch.Tensor | None = None,
         return_dict_in_generate: bool = False,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> ParakeetGenerateOutput | torch.LongTensor:
+    ) -> ParakeetCTCGenerateOutput | torch.LongTensor:
         r"""
         Example:
 
@@ -640,7 +677,7 @@ class ParakeetForCTC(ParakeetPreTrainedModel):
             sequences[~attention_mask] = self.config.pad_token_id
 
         if return_dict_in_generate:
-            return ParakeetGenerateOutput(
+            return ParakeetCTCGenerateOutput(
                 sequences=sequences,
                 logits=outputs.logits,
                 attentions=outputs.attentions,
@@ -650,4 +687,383 @@ class ParakeetForCTC(ParakeetPreTrainedModel):
         return sequences
 
 
-__all__ = ["ParakeetForCTC", "ParakeetEncoder", "ParakeetPreTrainedModel"]
+class ParakeetTDTDecoder(nn.Module):
+    """LSTM-based prediction network for TDT."""
+
+    def __init__(self, config: ParakeetTDTConfig):
+        super().__init__()
+        self.config = config
+        self.embedding = nn.Embedding(config.vocab_size + 1, config.decoder_hidden_size)
+        self.lstm = nn.LSTM(
+            input_size=config.decoder_hidden_size,
+            hidden_size=config.decoder_hidden_size,
+            num_layers=config.num_decoder_layers,
+            batch_first=True,
+        )
+        self.decoder_projector = nn.Linear(config.decoder_hidden_size, config.decoder_hidden_size)
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        hidden_state: torch.Tensor | None = None,
+        cell_state: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        input_ids = input_ids.to(self.decoder_projector.weight.device)
+        if hidden_state is None or cell_state is None:
+            hidden_state = torch.zeros(
+                self.config.num_decoder_layers,
+                input_ids.shape[0],
+                self.config.decoder_hidden_size,
+                device=self.decoder_projector.weight.device,
+                dtype=self.decoder_projector.weight.dtype,
+            )
+            cell_state = torch.zeros_like(hidden_state)
+        hidden_state = hidden_state.to(self.decoder_projector.weight.device)
+        cell_state = cell_state.to(self.decoder_projector.weight.device)
+
+        embeddings = self.embedding(input_ids)
+        lstm_output, (hidden_state, cell_state) = self.lstm(embeddings, (hidden_state, cell_state))
+        decoder_output = self.decoder_projector(lstm_output)
+        return decoder_output, hidden_state, cell_state
+
+
+class ParakeetTDTJointNetwork(nn.Module):
+    """Joint network that combines encoder and decoder outputs to predict tokens and durations."""
+
+    def __init__(self, config: ParakeetTDTConfig):
+        super().__init__()
+        self.encoder_projector = nn.Linear(config.encoder_config.hidden_size, config.decoder_hidden_size)
+        self.activation = ACT2FN[config.hidden_act]
+        self.token_head = nn.Linear(config.decoder_hidden_size, config.vocab_size + 1)
+        self.duration_head = nn.Linear(config.decoder_hidden_size, config.num_duration_bins)
+
+    def forward(
+        self,
+        encoder_output: torch.Tensor,
+        decoder_output: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        encoder_projected = self.encoder_projector(encoder_output)
+        joint_output = self.activation(encoder_projected + decoder_output)
+        token_logits = self.token_head(joint_output)
+        duration_logits = self.duration_head(joint_output)
+        return token_logits, duration_logits
+
+
+@auto_docstring(
+    custom_intro="""
+    Parakeet Encoder with a TDT (Token Duration Transducer) head.
+    """
+)
+class ParakeetForTDT(ParakeetPreTrainedModel):
+    config: ParakeetTDTConfig
+
+    def __init__(self, config: ParakeetTDTConfig):
+        super().__init__(config)
+        self.encoder = AutoModel.from_config(config.encoder_config)
+        self.decoder = ParakeetTDTDecoder(config)
+        self.joint = ParakeetTDTJointNetwork(config)
+
+        self.post_init()
+
+    @auto_docstring
+    @can_return_tuple
+    def forward(
+        self,
+        input_features: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> CausalLMOutput:
+        r"""
+        Example:
+
+        ```python
+        >>> from transformers import AutoProcessor, ParakeetForTDT
+        >>> from datasets import load_dataset, Audio
+
+        >>> model_id = "nvidia/parakeet-tdt-0.6b-v3"
+        >>> processor = AutoProcessor.from_pretrained(model_id)
+        >>> model = ParakeetForTDT.from_pretrained(model_id)
+
+        >>> ds = load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation")
+        >>> ds = ds.cast_column("audio", Audio(sampling_rate=processor.feature_extractor.sampling_rate))
+
+        >>> inputs = processor(ds[0]["audio"]["array"])
+        >>> outputs = model(**inputs)
+        ```
+        """
+        encoder_outputs = self.encoder(
+            input_features=input_features,
+            attention_mask=attention_mask,
+            **kwargs,
+        )
+
+        encoder_hidden_states = encoder_outputs.last_hidden_state
+
+        loss = None
+        if labels is not None:
+            if not is_torchaudio_available():
+                raise ImportError(
+                    "torchaudio is required for TDT loss computation. Install it with: pip install torchaudio"
+                )
+            from torchaudio.functional import rnnt_loss
+
+            logger.warning_once(
+                "Training uses standard RNNT loss from torchaudio, which does not train the duration head. "
+                "The model will be trained as a regular RNNT. To train with TDT loss (including duration "
+                "prediction), use NeMo's TDT loss implementation."
+            )
+
+            # Compute encoder output lengths
+            attention_mask = (
+                attention_mask
+                if attention_mask is not None
+                else torch.ones(input_features.shape[:-1], dtype=torch.long, device=input_features.device)
+            )
+            encoder_lengths = self._get_subsampling_output_length(attention_mask.sum(-1))
+
+            labels_mask = labels != -100
+            target_lengths = labels_mask.sum(-1)
+
+            labels = labels.clone()
+            labels[labels == -100] = self.config.pad_token_id
+
+            # Prepare decoder input: prepend blank token to labels
+            blank_tokens = torch.full(
+                (labels.shape[0], 1), self.config.pad_token_id, dtype=labels.dtype, device=labels.device
+            )
+            decoder_input = torch.cat([blank_tokens, labels], dim=1)
+
+            # Run decoder on full label sequence: (batch, U+1, decoder_hidden_size)
+            decoder_output, _, _ = self.decoder(decoder_input)
+
+            max_encoder_length = encoder_lengths.max().item()
+            encoder_hidden_states_trimmed = encoder_hidden_states[:, :max_encoder_length]
+
+            # Compute joint output for all (T, U+1) pairs via broadcasting
+            # encoder: (batch, T, 1, encoder_hidden) -> projected to (batch, T, 1, decoder_hidden_size)
+            # decoder: (batch, 1, U+1, decoder_hidden_size)
+            token_logits, _ = self.joint(
+                encoder_hidden_states_trimmed.unsqueeze(2),
+                decoder_output.unsqueeze(1),
+            )
+            # token_logits: (batch, T, U+1, vocab_size+1)
+
+            loss = rnnt_loss(
+                logits=token_logits.float(),
+                targets=labels.int(),
+                logit_lengths=encoder_lengths.int(),
+                target_lengths=target_lengths.int(),
+                blank=self.config.pad_token_id,
+                reduction="mean",
+            )
+
+        return CausalLMOutput(
+            loss=loss,
+            logits=encoder_hidden_states,
+            hidden_states=encoder_outputs.hidden_states,
+            attentions=encoder_outputs.attentions,
+        )
+
+    @torch.no_grad()
+    def generate(
+        self,
+        input_features: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        return_timestamps: bool = False,
+        return_dict_in_generate: bool = False,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> ParakeetTDTGenerateOutput | torch.LongTensor:
+        r"""
+        Perform TDT greedy decoding to generate token sequences.
+
+        Args:
+            return_timestamps (`bool`, *optional*, defaults to `False`):
+                Whether to return per-token timestamps in seconds. When `True`, forces
+                `return_dict_in_generate=True` and includes `token_timestamps` in the output.
+
+        Example:
+
+        ```python
+        >>> from transformers import AutoProcessor, ParakeetForTDT
+        >>> from datasets import load_dataset, Audio
+
+        >>> model_id = "nvidia/parakeet-tdt-0.6b-v3"
+        >>> processor = AutoProcessor.from_pretrained(model_id)
+        >>> model = ParakeetForTDT.from_pretrained(model_id)
+
+        >>> ds = load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation")
+        >>> ds = ds.cast_column("audio", Audio(sampling_rate=processor.feature_extractor.sampling_rate))
+
+        >>> inputs = processor(ds[0]["audio"]["array"])
+        >>> output = model.generate(**inputs, return_dict_in_generate=True, return_timestamps=True)
+
+        >>> transcription = processor.batch_decode(output.sequences, skip_special_tokens=True)
+        >>> print(transcription)
+        >>> print(output.token_timestamps)
+        ```
+        """
+        kwargs["return_dict"] = True
+        if return_timestamps:
+            return_dict_in_generate = True
+
+        batch_size = input_features.shape[0]
+        outputs: CausalLMOutput = self.forward(
+            input_features=input_features,
+            attention_mask=attention_mask,
+            **kwargs,
+        )
+        encoder_hidden_states = outputs.logits
+
+        device = encoder_hidden_states.device
+        sequence_length = encoder_hidden_states.shape[1]
+        if attention_mask is not None:
+            encoder_attention_mask = self._get_output_attention_mask(attention_mask, target_length=sequence_length)
+            valid_lengths = encoder_attention_mask.sum(dim=1).int()
+        else:
+            valid_lengths = torch.full((batch_size,), sequence_length, dtype=torch.int, device=device)
+
+        # Initialize decoder
+        hidden_state, cell_state = None, None
+        prev_tokens = torch.full((batch_size, 1), self.config.pad_token_id, dtype=torch.long, device=device)
+        decoder_output, hidden_state, cell_state = self.decoder(prev_tokens, hidden_state, cell_state)
+        decoder_output = decoder_output.to(device)
+        hidden_state = hidden_state.to(device)
+        cell_state = cell_state.to(device)
+
+        all_tokens = [[] for _ in range(batch_size)]
+        token_frame_indices = [[] for _ in range(batch_size)] if return_timestamps else None
+        token_durations_list = [[] for _ in range(batch_size)] if return_timestamps else None
+        batch_indices = torch.arange(batch_size, device=device)
+        time_indices = torch.zeros(batch_size, dtype=torch.long, device=device)
+        time_indices_current_labels = torch.zeros(batch_size, dtype=torch.long, device=device)
+        active_mask = time_indices < valid_lengths
+
+        max_symbols = self.config.max_symbols_per_step
+        symbols_per_step = torch.zeros(batch_size, dtype=torch.long, device=device)
+        last_label_time = torch.full((batch_size,), -1, dtype=torch.long, device=device)
+
+        while active_mask.any():
+            safe_time_indices = torch.clamp(time_indices, max=sequence_length - 1)
+            encoder_frames = encoder_hidden_states[batch_indices, safe_time_indices].unsqueeze(1)
+
+            token_logits, duration_logits = self.joint(encoder_frames, decoder_output)
+            token_logits = token_logits.squeeze(1).to(device)
+            duration_logits = duration_logits.squeeze(1).to(device)
+
+            tokens = token_logits.argmax(dim=-1)
+            durations = duration_logits.argmax(dim=-1)
+            blank_mask = active_mask & (tokens == self.config.pad_token_id)
+
+            # Force blank duration >= 1 to guarantee forward progress
+            durations = durations.masked_fill(blank_mask & (durations == 0), 1)
+
+            # Save pre-advance position for timestamp recording
+            time_indices_current_labels.copy_(time_indices)
+
+            # Advance time for all active elements
+            time_indices = time_indices + durations * active_mask
+            safe_time_indices = torch.clamp(time_indices, max=sequence_length - 1)
+            active_mask = time_indices < valid_lengths
+            advance_mask = active_mask & blank_mask
+
+            # Inner loop: skip past consecutive blanks to find non-blank
+            while advance_mask.any():
+                # Update timestamp tracking to current position
+                time_indices_current_labels = torch.where(advance_mask, time_indices, time_indices_current_labels)
+                encoder_frames = encoder_hidden_states[batch_indices, safe_time_indices].unsqueeze(1)
+
+                token_logits, duration_logits = self.joint(encoder_frames, decoder_output)
+                token_logits = token_logits.squeeze(1).to(device)
+                duration_logits = duration_logits.squeeze(1).to(device)
+
+                more_tokens = token_logits.argmax(dim=-1)
+                more_durations = duration_logits.argmax(dim=-1)
+
+                tokens = torch.where(advance_mask, more_tokens, tokens)
+                durations = torch.where(advance_mask, more_durations, durations)
+
+                blank_mask = tokens == self.config.pad_token_id
+                durations = durations.masked_fill(blank_mask & (durations == 0), 1)
+
+                time_indices = torch.where(advance_mask, time_indices + durations, time_indices)
+                safe_time_indices = torch.clamp(time_indices, max=sequence_length - 1)
+                active_mask = time_indices < valid_lengths
+                advance_mask = active_mask & blank_mask
+
+            # Record results for non-blank tokens found
+            emit_mask = active_mask & (tokens != self.config.pad_token_id)
+            for i in range(batch_size):
+                if emit_mask[i]:
+                    all_tokens[i].append(tokens[i].item())
+                    if token_frame_indices is not None:
+                        token_frame_indices[i].append(time_indices_current_labels[i].item())
+                    if token_durations_list is not None:
+                        token_durations_list[i].append(durations[i].item())
+
+            if emit_mask.any():
+                new_prev_tokens = tokens.unsqueeze(1)
+                new_decoder_output, new_hidden_state, new_cell_state = self.decoder(
+                    new_prev_tokens, hidden_state, cell_state
+                )
+                new_decoder_output = new_decoder_output.to(device)
+                new_hidden_state = new_hidden_state.to(device)
+                new_cell_state = new_cell_state.to(device)
+
+                emit_mask_expanded = emit_mask.view(batch_size, 1, 1)
+                decoder_output = torch.where(emit_mask_expanded, new_decoder_output, decoder_output)
+
+                emit_mask_state = emit_mask.view(1, batch_size, 1)
+                hidden_state = torch.where(emit_mask_state, new_hidden_state, hidden_state)
+                cell_state = torch.where(emit_mask_state, new_cell_state, cell_state)
+
+            # Track symbols emitted per time step; force advance when max_symbols reached
+            time_changed = time_indices_current_labels != last_label_time
+            symbols_per_step = torch.where(time_changed, torch.zeros_like(symbols_per_step), symbols_per_step)
+            symbols_per_step = torch.where(emit_mask, symbols_per_step + 1, symbols_per_step)
+            last_label_time = torch.where(emit_mask, time_indices_current_labels, last_label_time)
+            force_advance = active_mask & (symbols_per_step >= max_symbols)
+            time_indices = time_indices + force_advance.long()
+            symbols_per_step = symbols_per_step.masked_fill(force_advance, 0)
+
+            active_mask = time_indices < valid_lengths
+
+        # Pad sequences to same length
+        max_len = max((len(seq) for seq in all_tokens), default=0)
+        if max_len == 0:
+            max_len = 1
+
+        sequences = torch.full((batch_size, max_len), self.config.pad_token_id, dtype=torch.long, device=device)
+        for i in range(batch_size):
+            seq_len = len(all_tokens[i])
+            if seq_len > 0:
+                sequences[i, :seq_len] = torch.tensor(all_tokens[i], dtype=torch.long, device=device)
+
+        token_timestamps = None
+        token_durations = None
+        if return_timestamps:
+            token_timestamps = torch.full((batch_size, max_len), 0.0, dtype=torch.float, device=device)
+            token_durations = torch.full((batch_size, max_len), 0, dtype=torch.long, device=device)
+            for i in range(batch_size):
+                num_tokens = len(token_frame_indices[i])
+                if num_tokens > 0:
+                    token_timestamps[i, :num_tokens] = (
+                        torch.tensor(token_frame_indices[i], dtype=torch.float, device=device) / self.config.frame_rate
+                    )
+                    token_durations[i, :num_tokens] = torch.tensor(
+                        token_durations_list[i], dtype=torch.long, device=device
+                    )
+
+        if return_dict_in_generate:
+            return ParakeetTDTGenerateOutput(
+                sequences=sequences,
+                token_timestamps=token_timestamps,
+                token_durations=token_durations,
+                attentions=outputs.attentions,
+                hidden_states=outputs.hidden_states,
+            )
+
+        return sequences
+
+
+__all__ = ["ParakeetForCTC", "ParakeetForTDT", "ParakeetEncoder", "ParakeetPreTrainedModel"]

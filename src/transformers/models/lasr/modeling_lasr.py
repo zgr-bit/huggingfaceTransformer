@@ -555,9 +555,9 @@ class LasrEncoder(LasrPreTrainedModel):
 
 
 @dataclass
-class LasrGenerateOutput(ModelOutput):
+class LasrCTCGenerateOutput(ModelOutput):
     """
-    Outputs of Lasr models.
+    Outputs of Lasr CTC model generation.
 
     Args:
         sequences (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
@@ -677,7 +677,7 @@ class LasrForCTC(LasrPreTrainedModel):
         attention_mask: torch.Tensor | None = None,
         return_dict_in_generate: bool = False,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> LasrGenerateOutput | torch.LongTensor:
+    ) -> LasrCTCGenerateOutput | torch.LongTensor:
         r"""
         Example:
 
@@ -715,7 +715,7 @@ class LasrForCTC(LasrPreTrainedModel):
             sequences[~attention_mask] = self.config.pad_token_id
 
         if return_dict_in_generate:
-            return LasrGenerateOutput(
+            return LasrCTCGenerateOutput(
                 sequences=sequences,
                 logits=outputs.logits,
                 attentions=outputs.attentions,
