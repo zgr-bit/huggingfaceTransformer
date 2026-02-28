@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 import queue
 import threading
 from abc import abstractmethod
@@ -58,7 +59,7 @@ The maximum number of cached graphs is controlled by MAX_CACHED_GRAPHS (default 
 """
 Q_PADDING_INTERVAL_SIZE = 64
 KV_PADDING_INTERVAL_SIZE = 512 * 32  # 512 blocks of 32 tokens (interval size is in tokens for both Q and KV)
-MAX_CACHED_GRAPHS = 32
+MAX_CACHED_GRAPHS = 16
 
 
 # We cannot use `PreTrainedModel` for circular import reasons, so this helps keep track of the basic types
@@ -98,6 +99,7 @@ class ContinuousBatchProcessor:
         kv_padding_interval_size: int,
         max_cached_graphs: int,
         use_async_batching: bool,
+        timing_output_file: str | None = None,
     ) -> None:
         """Initialize the continuous batch processor.
 
@@ -148,15 +150,16 @@ class ContinuousBatchProcessor:
 
         # Setup inputs and outputs
         self.use_async_batching = use_async_batching
+        time_forward_pass = timing_output_file is not None
         if self.use_async_batching:
             # Since in async there are 2 IO pairs, there are also 2 graph buffers: we divide the max_cached_graphs by 2
             max_cached_graphs = ceil(max_cached_graphs / 2)
             self.inputs_and_outputs = ContinuousBatchingAsyncIOs(
-                cache, config, model_device, model_dtype, max_cached_graphs
+                cache, config, model_device, model_dtype, max_cached_graphs, time_forward_pass
             )
         else:
             self.inputs_and_outputs = ContinuousBatchingIOs(
-                cache, config, model_device, model_dtype, max_cached_graphs
+                cache, config, model_device, model_dtype, max_cached_graphs, time_forward_pass
             )
 
     def __repr__(self) -> str:
@@ -180,7 +183,7 @@ class ContinuousBatchProcessor:
                 break
             except Exception as e:
                 logger.error(f"Error processing new request: {e}", exc_info=True)
-                state: RequestState = locals().get("state")  # type:ignore
+                state: RequestState = locals().get("state")
                 if state is not None:
                     self._handle_request_error(e, state)
 
@@ -464,7 +467,7 @@ class ContinuousBatchProcessor:
         logits_2d = logits.view(batch_size * seq_len, vocab_size)
         input_ids_2d = batch_data["input_ids"].view(batch_size * seq_len)
         # Process with 2D tensors#
-        processed_logits_2d = logit_processor(input_ids_2d, logits_2d)  # type: ignore[arg-type]
+        processed_logits_2d = logit_processor(input_ids_2d, logits_2d)
         # Reshape back to 3D
         return processed_logits_2d.view(batch_size, seq_len, vocab_size)
 
@@ -504,6 +507,7 @@ class ContinuousBatchingManager:
         max_cached_graphs: int = 0,
         allow_block_sharing: bool = True,
         use_async_batching: bool | None = None,
+        timing_output_file: str | None = None,
     ) -> None:
         """Initialize the continuous batching manager.
 
@@ -516,6 +520,7 @@ class ContinuousBatchingManager:
             max_cached_graphs: (optional) Maximum number of cached CUDA graphs. 0 uses default.
             allow_block_sharing: (optional) Whether to allow block sharing if the model has some full attention layers
             use_async_batching: Whether to use async API or not. If None, will be automatically detected.
+            timing_output_file: (optional) Path to write timing data. If set, enables timing instrumentation.
         """
         # Reload paged version of the attention implementation if necessary
         if "paged|" not in model.config._attn_implementation:
@@ -534,6 +539,8 @@ class ContinuousBatchingManager:
         self._generation_thread = None
         self._request_counter = 0
         self._request_lock = threading.Lock()
+        self._start_time = perf_counter()
+        self.timing_output_file = timing_output_file
 
         # Generation config related arguments
         generation_config = model.generation_config if generation_config is None else generation_config
@@ -559,6 +566,11 @@ class ContinuousBatchingManager:
         # transfers, and if CUDA graphs are not turned off, because that would mean we are trying to save memory
         else:
             self.use_async_batching = self.use_cuda_graph and not attn_mask_is_needed(self.model.config)
+            logger.info(
+                f"No behavior specified for use_async_batching, choosing {self.use_async_batching = } because CUDA "
+                "graphs are turned on and no attention mask is needed. If you want to save memory, you can disable "
+                "asynchronous batching but it will degrade performance."
+            )
 
         # Padding interval sizes for Q and KV (0 means use defaults)
         self.q_padding_interval_size = (
@@ -646,6 +658,19 @@ class ContinuousBatchingManager:
                 logger.info(
                     f"\nPrefix sharing was on. Total prefix length: {self.batch_processor.cache._total_prefix_length}"
                 )
+            time_tracker = self.batch_processor.inputs_and_outputs.time_tracker
+            if time_tracker is not None and self.timing_output_file is not None:
+                time_tracker.flush_gpu_queue(blocking=True)
+                with open(self.timing_output_file, "w") as f:
+                    json.dump(
+                        {
+                            "cpu_prepare_times": time_tracker.cpu_prepare_times,
+                            "gpu_compute_times": time_tracker.gpu_compute_times,
+                            "idle_transfer_times": time_tracker.idle_transfer_times,
+                            "total_time": perf_counter() - self._start_time,
+                        },
+                        f,
+                    )
 
         if self._generation_thread is None:
             logger.warning("Manager not started.")
@@ -834,10 +859,15 @@ class ContinuousBatchingManager:
                 kv_padding_interval_size=self.kv_padding_interval_size,
                 max_cached_graphs=self.max_cached_graphs,
                 use_async_batching=self.use_async_batching,
+                timing_output_file=self.timing_output_file,
             )
             self.batch_processor = batch_processor
             self.current_batch = 0
             logger.debug(f"batch_processor created in {perf_counter() - t1} seconds")
+
+            # If timing is enabled, we start the timer
+            if batch_processor.inputs_and_outputs.time_tracker is not None:
+                batch_processor.inputs_and_outputs.time_tracker.start_cpu_span()
 
             # If using the async API, we bootstrap the first batch w/out update
             if self.batch_processor.use_async_batching:
@@ -916,6 +946,7 @@ class ContinuousMixin:
         timeout: float | None = None,
         use_async_batching: bool | None = None,  # leave to None for automatic detection
         max_cached_graphs: int = 0,
+        timing_output_file: str | None = None,
     ) -> Generator[ContinuousBatchingManager]:
         manager = self.init_continuous_batching(
             generation_config=generation_config,
@@ -926,6 +957,7 @@ class ContinuousMixin:
             max_cached_graphs=max_cached_graphs,
             allow_block_sharing=allow_block_sharing,
             use_async_batching=use_async_batching,
+            timing_output_file=timing_output_file,
         )
         manager.start()
         try:
@@ -947,6 +979,7 @@ class ContinuousMixin:
         allow_block_sharing: bool = True,
         use_async_batching: bool | None = None,
         max_cached_graphs: int = 0,
+        timing_output_file: str | None = None,
     ) -> ContinuousBatchingManager:
         """Initialize a manager for continuous batching inference.
 
@@ -959,6 +992,7 @@ class ContinuousMixin:
             allow_block_sharing: A flag to allow block sharing if the model has some full attention layers
             use_async_batching: Whether to use async API or not. If None, will be automatically detected.
             max_cached_graphs: Maximum number of cached CUDA graphs. 0 uses default.
+            timing_output_file: Path to write timing data (JSON). Enables timing if set.
         Returns:
             `ContinuousBatchingManager`: The manager instance to add requests and retrieve results.
         """
@@ -975,7 +1009,7 @@ class ContinuousMixin:
 
         # Create and return the manager
         return ContinuousBatchingManager(
-            model=self,  # type: ignore
+            model=self,
             generation_config=gen_config,
             manual_eviction=manual_eviction,
             max_queue_size=max_queue_size,
@@ -984,6 +1018,7 @@ class ContinuousMixin:
             allow_block_sharing=allow_block_sharing,
             use_async_batching=use_async_batching,
             max_cached_graphs=max_cached_graphs,
+            timing_output_file=timing_output_file,
         )
 
     # TODO: support streaming
@@ -1000,6 +1035,7 @@ class ContinuousMixin:
         progress_bar: bool = True,
         use_async_batching: bool | None = None,
         max_cached_graphs: int = 0,
+        timing_output_file: str | None = None,
         **kwargs,
     ) -> dict[str, GenerationOutput]:
         """Generate sequences for a batch of prompts using continuous batching.
@@ -1014,6 +1050,7 @@ class ContinuousMixin:
             progress_bar: If set to true, a progress bar will be displayed
             use_async_batching: Whether to use async double buffering or not. If None, will be automatically detected.
             max_cached_graphs: Maximum number of cached CUDA graphs. 0 uses default.
+            timing_output_file: Path to write timing data (JSON). Enables timing if set.
             **kwargs: Additional generation parameters
 
         Returns:
@@ -1039,6 +1076,7 @@ class ContinuousMixin:
             block=True,
             timeout=5,
             use_async_batching=use_async_batching,
+            timing_output_file=timing_output_file,
         )
         logging_cm = logging_redirect_tqdm([logger])
         pbar_cm = tqdm(
