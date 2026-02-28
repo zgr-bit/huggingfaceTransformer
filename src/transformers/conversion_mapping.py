@@ -304,6 +304,23 @@ def _build_checkpoint_conversion_mapping():
                 operations=[MergeModulelist(dim=0)],
             ),
         ],
+        "pi0": [
+            WeightRenaming("paligemma_with_expert.paligemma.model.vision_tower", "model.vision_tower"),
+            WeightRenaming(
+                "paligemma_with_expert.paligemma.model.multi_modal_projector",
+                "model.multi_modal_projector",
+            ),
+            WeightRenaming("paligemma_with_expert.paligemma.lm_head", "model.language_model.embed_tokens"),
+            WeightRenaming("paligemma_with_expert.paligemma.model.language_model", "model.language_model"),
+            WeightRenaming("paligemma_with_expert.gemma_expert.lm_head", "model.expert.embed_tokens"),
+            WeightRenaming("paligemma_with_expert.gemma_expert.model", "model.expert"),
+        ],
+        "pi0_fast": [
+            WeightRenaming("paligemma.model.vision_tower", "model.vision_tower"),
+            WeightRenaming("paligemma.model.multi_modal_projector", "model.multi_modal_projector"),
+            WeightRenaming("paligemma.lm_head", "model.language_model.embed_tokens"),
+            WeightRenaming("paligemma.model.language_model", "model.language_model"),
+        ],
         "timm_wrapper": [
             # Simply add the prefix `timm_model`
             # TODO: Would be probably much cleaner with a `add_prefix` argument in WeightRenaming
