@@ -2344,8 +2344,8 @@ class PreTrainedModel(nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToH
         """
         if getattr(module, "_is_hf_initialized", False):
             return
-
-        # This check is for remote code that does NOT use either `torch.init` or `transformers.initialization` in `_init_weights`
+        try:
+            # This check is for remote code that does NOT use either `torch.init` or `transformers.initialization` in `_init_weights`
         # which allow to check the flag directly on param. As they don't and write the params in-place, params would be reinitialized
         # otherwise
         if (
@@ -2361,6 +2361,8 @@ class PreTrainedModel(nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToH
             return
 
         self._init_weights(module)
+        except Exception as e:
+            pass
         module._is_hf_initialized = True
 
     @torch.no_grad()
