@@ -17,16 +17,17 @@ from functools import wraps
 
 from ..utils import logging
 from ..utils.generic import GeneralInterface
-from ..utils.import_utils import is_grouped_mm_available, is_torch_available, is_torchdynamo_compiling
+from ..utils.import_utils import is_torch_available, is_torchdynamo_compiling
 
 
 if is_torch_available():
     import torch
 
+
 logger = logging.get_logger(__name__)
 
 # Examples of experts class with its eager mm implementation
-# class Experts(nn.Module):
+# class Experts(torch.nn.Module):
 #     """Collection of expert weights stored as 3D tensors."""
 
 #     def __init__(self, config):
@@ -34,8 +35,8 @@ logger = logging.get_logger(__name__)
 #         self.num_experts = config.n_routed_experts
 #         self.hidden_dim = config.hidden_size
 #         self.intermediate_dim = config.moe_intermediate_size
-#         self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
-#         self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
+#         self.gate_up_proj = torch.nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
+#         self.down_proj = torch.nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
 #         self.act_fn = ACT2FN[config.hidden_act]
 
 #     def forward(
@@ -56,9 +57,9 @@ logger = logging.get_logger(__name__)
 #                 continue
 #             top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
 #             current_state = hidden_states[token_idx]
-#             gate, up = nn.functional.linear(current_state, self.gate_up_proj[expert_idx]).chunk(2, dim=-1)
+#             gate, up = torch.nn.functional.linear(current_state, self.gate_up_proj[expert_idx]).chunk(2, dim=-1)
 #             current_hidden_states = self.act_fn(gate) * up
-#             current_hidden_states = nn.functional.linear(current_hidden_states, self.down_proj[expert_idx])
+#             current_hidden_states = torch.nn.functional.linear(current_hidden_states, self.down_proj[expert_idx])
 #             current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
 #             final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(final_hidden_states.dtype))
 
@@ -253,7 +254,7 @@ def _can_use_grouped_mm(input: torch.Tensor, weight: torch.Tensor, offs: torch.T
         # torch.grouped_mm is not supported in torch.compile with dtypes other than bfloat16
         return False
 
-    return is_grouped_mm_available()
+    return hasattr(torch.nn.functional, "grouped_mm") or hasattr(torch, "_grouped_mm")
 
 
 def _grouped_mm(
@@ -347,7 +348,9 @@ def grouped_mm_experts_forward(
 
     # Sort by expert for grouped processing
     perm = torch.argsort(expert_ids)
-    inv_perm = torch.argsort(perm)
+    inv_perm = torch.empty_like(perm)
+    inv_perm[perm] = torch.arange(perm.size(0), device=device)
+
     expert_ids_g = expert_ids[perm]
     sample_weights_g = sample_weights[perm]
     selected_hidden_states_g = selected_hidden_states[perm]
@@ -366,8 +369,8 @@ def grouped_mm_experts_forward(
     # using histc instead of bincount to avoid cuda graph issues
     # With deterministic algorithms, CPU only supports float input, CUDA only supports int input.
     histc_input = expert_ids_g.float() if device.type == "cpu" else expert_ids_g.int()
-    num_tokens_per_expert = torch.histc(histc_input, bins=self.num_experts, min=0, max=self.num_experts - 1)
-    offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
+    tokens_per_expert = torch.histc(histc_input, bins=self.num_experts, min=0, max=self.num_experts - 1)
+    offsets = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
 
     # --- Up projection per expert (grouped) ---
     gate_up_out = _grouped_linear(
