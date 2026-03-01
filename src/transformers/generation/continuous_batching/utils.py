@@ -11,12 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from collections import OrderedDict
+import re
+from collections import OrderedDict, deque
 from math import ceil
+from time import perf_counter
 
 import torch
 
 from transformers.configuration_utils import PretrainedConfig
+
+from .requests import logger
 
 
 class CudaGraphBuffer:
@@ -34,16 +38,99 @@ class CudaGraphBuffer:
             self._storage.move_to_end((q_len, kv_len))
         return graph
 
+    def plan_for_new_graph(self) -> None:
+        while len(self._storage) >= self.max_size:
+            evicted_key, evicted_graph = self._storage.popitem(last=False)
+            logger.info(f"Evicting graph for {evicted_key = }")
+            evicted_graph.reset()
+
     def set_graph(self, q_len: int, kv_len: int, graph: torch.cuda.CUDAGraph) -> None:
-        if len(self._storage) >= self.max_size:
-            _, graph = self._storage.popitem(last=False)
-            graph.reset()
+        # In our use case, this should not have any effect because we plan for a new graph before it is captured
+        self.plan_for_new_graph()
         self._storage[(q_len, kv_len)] = graph
+
+    def __del__(self) -> None:
+        original_max_size = self.max_size
+        self.max_size = 1  # 0 would cause an infinite loop, 1 is enough to clear all graphs
+        self.plan_for_new_graph()
+        self.max_size = original_max_size
+
+class CpuGpuTimeTracker:
+    """Tracks CPU and GPU time spans for performance analysis. GPU times use async CUDA events for no added overhead.
+    There are three monitored spans:
+     - CPU prepare time: corresponds to the time spent preparing and updating batches on CPU
+     - GPU compute time: corresponds to the time spent computing the forward pass on GPU
+     - idle transfer time: only in async batching, corresponds to the time spent waiting for H2D transfer to complete
+    """
+
+    def __init__(self, compute_stream: torch.cuda.Stream) -> None:
+        # Public timing-related accumulators
+        self.cpu_prepare_times: list[float] = []
+        self.idle_transfer_times: list[float] = []
+        self.gpu_compute_times: list[float] = []
+        # Private GPU-related attributes
+        self._compute_stream = compute_stream
+        self._gpu_queue: deque[tuple[torch.cuda.Event, torch.cuda.Event]] = deque()
+        self._event_buffer = [
+            (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(3)
+        ]
+        self._index = 0
+
+    def get_event_pair(self) -> tuple[torch.cuda.Event, torch.cuda.Event]:
+        start_event, end_event = self._event_buffer[self._index]
+        self._index = (self._index + 1) % len(self._event_buffer)
+        return start_event, end_event
+
+    def start_cpu_span(self) -> None:
+        start_time = perf_counter()
+        self.cpu_prepare_times.append(start_time)
+
+    def end_cpu_span(self) -> None:
+        end_time = perf_counter()
+        self.cpu_prepare_times[-1] = end_time - self.cpu_prepare_times[-1]
+
+    def start_idle_span(self) -> None:
+        start_time = perf_counter()
+        self.idle_transfer_times.append(start_time)
+
+    def end_idle_span(self) -> None:
+        end_time = perf_counter()
+        self.idle_transfer_times[-1] = end_time - self.idle_transfer_times[-1]
+
+    def start_gpu_span(self) -> None:
+        self.flush_gpu_queue(blocking=False)
+        start_event, end_event = self.get_event_pair()
+        start_event.record(stream=self._compute_stream)
+        self._gpu_queue.append((start_event, end_event))
+
+    def end_gpu_span(self) -> None:
+        self._gpu_queue[-1][1].record(stream=self._compute_stream)
+
+    def flush_gpu_queue(self, blocking: bool) -> None:
+        while self._gpu_queue:
+            start_event, end_event = self._gpu_queue.popleft()
+            # If blocking, wait for the end event to be ready
+            if blocking:
+                end_event.synchronize()
+                self.gpu_compute_times.append(start_event.elapsed_time(end_event))
+            # Otherwise, only flush if the end event is ready
+            elif end_event.query():
+                self.gpu_compute_times.append(start_event.elapsed_time(end_event))
+            # If it is not, add the event pair back to the queue
+            else:
+                self._gpu_queue.appendleft((start_event, end_event))
+                break
 
 
 def attn_mask_is_needed(config: PretrainedConfig) -> bool:
     """Checks if attention mask is needed for the given (config)."""
     return config._attn_implementation in ["paged|eager", "paged|sdpa"]
+
+
+def is_flash_attn_3(attn_implementation: str) -> bool:
+    if not isinstance(attn_implementation, str):
+        return False
+    return re.match(r".*flash[ ._-]?(attention|attn)[ ._-]?3", attn_implementation) is not None
 
 
 def pad_to_interval(size: int, interval_size: int, max_value: int) -> int:
