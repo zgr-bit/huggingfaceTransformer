@@ -21,6 +21,7 @@ from typing import Any
 
 
 _DIGIT_RX = re.compile(r"(?<=\.)(\d+)(?=\.|$)")  # numbers between dots or at the end
+_IS_INTERACTIVE = sys.stdout.isatty()  # whether the output  is a terminal (for color formatting)
 
 
 def _pattern_of(key: str) -> str:
@@ -120,18 +121,12 @@ PALETTE = {
 
 def _color(s, color):
     """Return color-formatted input `s` if `sys.stdout` is interactive, e.g. connected to a terminal."""
-    if sys.stdout.isatty():
-        return f"{PALETTE[color]}{s}{PALETTE['reset']}"
-    else:
-        return s
+    return f"{PALETTE[color]}{s}{PALETTE['reset']}" if _IS_INTERACTIVE else s
 
 
-def _palette(color: str):
+def _palette(style: str):
     """Return the ANSI code for the given color or format if `sys.stdout` is interactive, else return an empty string."""
-    if sys.stdout.isatty():
-        return PALETTE[color]
-    else:
-        return ""
+    return PALETTE[style] if _IS_INTERACTIVE else ""
 
 
 def _get_terminal_width(default=80):
