@@ -135,6 +135,14 @@ _import_structure = {
         "replace_with_mxfp4_linear",
         "swizzle_mxfp4",
     ],
+    "mxfp4_backward": [
+        "MatmulOGSFunction",
+        "SwiGLUFunction",
+        "matmul_ogs_with_backward",
+        "swiglu_backward_torch",
+        "swiglu_backward_triton",
+        "swiglu_with_backward",
+    ],
     "neftune": [
         "activate_neftune",
         "deactivate_neftune",
